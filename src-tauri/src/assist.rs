@@ -650,6 +650,9 @@ pub fn cancel_typer(app: AppHandle) {
 /// this app is allowed to open, and a notification would be captured by
 /// screen recorders, which is the thing the whole design avoids.
 pub fn notify(app: &AppHandle, message: &str, is_error: bool) {
+    // A notice is not an answer. Sending it down the `error` stage made the
+    // frontend print it into the answer pane and blank the previous answer, so
+    // "Armed: 412 characters" wiped the text the user was about to type.
     let mut event = AssistEvent::stage(if is_error { "error" } else { "notice" });
     if is_error {
         event.error = message.to_string();

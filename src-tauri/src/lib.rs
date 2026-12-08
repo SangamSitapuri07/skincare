@@ -418,7 +418,9 @@ fn arm_typer(app: &AppHandle) {
     match typer.arm(state.get()) {
         Ok(chars) => assist::notify(
             app,
-            &format!("Armed: {chars} characters. Focus the target window, press the hotkey again. Esc cancels."),
+            &format!(
+                "Armed: {chars} characters. Focus the target window, then Ctrl+Shift+Y. Ctrl+Shift+X cancels."
+            ),
             false,
         ),
         Err(err) => assist::notify(app, &err, true),
