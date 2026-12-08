@@ -127,10 +127,31 @@ export async function resizePanel(
   await invoke('resize_panel', { width, height, from })
 }
 
+/** How the screenshot is turned into a prompt. */
+export type AskMode = 'quick' | 'debug'
+
 /** Capture the screen silently and ask the model. Resolves when started. */
-export async function captureAndAsk(question = ''): Promise<void> {
+export async function captureAndAsk(question = '', mode: AskMode = 'quick'): Promise<void> {
   if (!runningInTauri) requireTauri('Screen capture')
-  await invoke('capture_and_ask', { question })
+  await invoke('capture_and_ask', { question, mode })
+}
+
+/**
+ * Ask about the screenshot that was captured last, without capturing again.
+ *
+ * This is what the Send and Debug hotkeys do: same pixels, different question.
+ * Separated from `captureAndAsk` precisely so a second look cannot silently
+ * send a different screen than the one the user meant.
+ */
+export async function askLastShot(mode: AskMode = 'quick'): Promise<void> {
+  if (!runningInTauri) requireTauri('Sending a screenshot')
+  await invoke('ask_last_shot', { mode })
+}
+
+/** Hide the panel. Used by the close button; the toggle hotkey is in Rust. */
+export async function hidePanelNow(): Promise<void> {
+  if (!runningInTauri) return
+  await invoke('hide_panel')
 }
 
 /** Attach an image from disk instead of the screen. */
@@ -188,4 +209,30 @@ export function onAssist(handler: (payload: AssistEvent) => void): Promise<() =>
 export function onFocusQuestion(handler: () => void): Promise<() => void> {
   if (!runningInTauri) return Promise.resolve(() => {})
   return listen('ghost://focus-question', () => handler())
+}
+
+/**
+ * View-only hotkey events.
+ *
+ * Rust owns the key registrations; nothing about what these look like belongs
+ * in Rust, so each one is just a notification the panel reacts to.
+ */
+export function onTypingToggle(handler: () => void): Promise<() => void> {
+  if (!runningInTauri) return Promise.resolve(() => {})
+  return listen('ghost://typing', () => handler())
+}
+
+export function onResetTyping(handler: () => void): Promise<() => void> {
+  if (!runningInTauri) return Promise.resolve(() => {})
+  return listen('ghost://reset-typing', () => handler())
+}
+
+export function onShortcutsToggle(handler: () => void): Promise<() => void> {
+  if (!runningInTauri) return Promise.resolve(() => {})
+  return listen('ghost://shortcuts', () => handler())
+}
+
+export function onDimToggle(handler: () => void): Promise<() => void> {
+  if (!runningInTauri) return Promise.resolve(() => {})
+  return listen('ghost://dim', () => handler())
 }

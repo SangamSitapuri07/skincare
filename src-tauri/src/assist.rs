@@ -6,6 +6,7 @@
 //! takes focus until the answer is ready to read.
 
 use serde::Serialize;
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::capture;
@@ -19,6 +20,10 @@ pub const EVENT_ASSIST: &str = "ghost://assist";
 
 /// Ask the UI to focus the question input.
 pub const EVENT_ASK_FOCUS: &str = "ghost://focus-question";
+
+/// Show or hide the panel. Sent by the single toggle hotkey so the same key
+/// both raises and dismisses it.
+pub const EVENT_TOGGLE: &str = "ghost://toggle-panel";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,6 +123,12 @@ fn save_settings(app: &AppHandle, settings: &StoredSettings) -> Result<String, S
 /// The whole pipeline. Safe to call from a hotkey handler: it does the slow
 /// work on a background thread and never blocks the event loop.
 pub fn run(app: AppHandle, question: String) {
+    run_with_mode(app, question, providers::Mode::Quick)
+}
+
+/// `run`, but with a prompt mode. `Quick` is the plain screenshot-and-ask
+/// path; the other modes change only the instruction, not the plumbing.
+pub fn run_with_mode(app: AppHandle, question: String, mode: providers::Mode) {
     if let Some(window) = panel::panel(&app) {
         if !window.is_visible().unwrap_or(false) {
             let _ = window.show();
@@ -158,6 +169,12 @@ pub fn run(app: AppHandle, question: String) {
             }
         };
 
+        // Cache it so the send/debug hotkeys can reuse these exact pixels
+        // instead of capturing a second, possibly different, screen.
+        if let Some(cache) = app.try_state::<LastShot>() {
+            cache.store(&shot);
+        }
+
         let mut capturing = AssistEvent::stage("thinking");
         capturing.source = shot.source.clone();
         capturing.width = shot.width;
@@ -172,7 +189,7 @@ pub fn run(app: AppHandle, question: String) {
             &resolved.provider_settings(),
             &shot,
             &question,
-            &providers::Mode::Quick,
+            &mode,
         );
 
         match result {
@@ -187,7 +204,88 @@ pub fn run(app: AppHandle, question: String) {
                 event.bytes = shot.jpeg.len();
                 event.latency_ms = answer.latency_ms;
                 emit(&app, event);
-                panel::ensure_height(&app, 520.0);
+                // Only grows if the answer genuinely needs the room.
+                panel::ensure_height(&app, 360.0);
+            }
+            Err(err) => emit_error(&app, err),
+        }
+    });
+}
+
+/// The screenshot from the last successful capture, kept in memory only so the
+/// "send to AI" and "debug code" hotkeys can work without capturing again.
+///
+/// Deliberately not written to disk: a screenshot of the whole screen is the
+/// most sensitive thing this app ever holds, and the point of a stale-shot
+/// cache is convenience, not persistence.
+pub struct LastShot(Mutex<Option<capture::Shot>>);
+
+impl Default for LastShot {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl LastShot {
+    pub fn store(&self, shot: &capture::Shot) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(capture::Shot {
+                jpeg: shot.jpeg.clone(),
+                width: shot.width,
+                height: shot.height,
+                source: shot.source.clone(),
+            });
+        }
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.0.lock().map(|s| s.is_some()).unwrap_or(false)
+    }
+}
+
+/// Ask about the screenshot already on screen, without capturing again.
+///
+/// This is what "send to AI" and "debug code" mean: the user staged a frame
+/// with Ctrl+Shift+S, looked at it, and now wants a different question against
+/// the same pixels.
+pub fn ask_last(app: &AppHandle, mode: providers::Mode) {
+    let cached = app
+        .try_state::<LastShot>()
+        .and_then(|slot| slot.0.lock().ok().and_then(|s| s.clone()));
+
+    let Some(shot) = cached else {
+        emit_error(
+            app,
+            "Nothing captured yet. Press the capture hotkey first, then send or debug.".into(),
+        );
+        panel::summon(app);
+        return;
+    };
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let mut thinking = AssistEvent::stage("thinking");
+        thinking.source = shot.source.clone();
+        thinking.width = shot.width;
+        thinking.height = shot.height;
+        thinking.bytes = shot.jpeg.len();
+        emit(&app, thinking);
+
+        let resolved = resolved(&app);
+        // A typed question is ignored here on purpose: these hotkeys are the
+        // "no typing" path, and the mode carries the instruction.
+        match providers::ask(&resolved.provider_settings(), &shot, "", &mode) {
+            Ok(answer) => {
+                let mut event = AssistEvent::stage("done");
+                event.text = answer.text;
+                event.provider = answer.provider;
+                event.model = answer.model;
+                event.source = shot.source;
+                event.width = shot.width;
+                event.height = shot.height;
+                event.bytes = shot.jpeg.len();
+                event.latency_ms = answer.latency_ms;
+                emit(&app, event);
             }
             Err(err) => emit_error(&app, err),
         }
@@ -234,9 +332,20 @@ pub fn reload_env(app: AppHandle) -> settings::PublicSettings {
 }
 
 /// Ask about the screen right now, with an optional typed question.
+///
+/// `mode` is optional so the existing frontend call keeps working; an unknown
+/// string falls back to `Quick` instead of failing the request.
 #[tauri::command]
-pub fn capture_and_ask(app: AppHandle, question: Option<String>) {
-    run(app, question.unwrap_or_default());
+pub fn capture_and_ask(app: AppHandle, question: Option<String>, mode: Option<String>) {
+    let mode = mode.as_deref().map(providers::Mode::from_id).unwrap_or_default();
+    run_with_mode(app, question.unwrap_or_default(), mode);
+}
+
+/// Re-ask about the screenshot already captured, without a second capture.
+#[tauri::command]
+pub fn ask_last_shot(app: AppHandle, mode: Option<String>) {
+    let mode = mode.as_deref().map(providers::Mode::from_id).unwrap_or_default();
+    ask_last(&app, mode);
 }
 
 /// Ask about an image the user picked instead of the screen. Useful when the

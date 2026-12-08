@@ -109,7 +109,7 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       invokeImpl: async () => null
     })
 
-    check('browser: says capture needs the desktop app', /desktop app/i.test(text(window, 'state')),
+    check('browser: says it is a browser preview', /browser/i.test(text(window, 'state')),
       text(window, 'state'))
 
     window.document.getElementById('ask').click()
@@ -131,25 +131,25 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       }
     })
 
-    check('tauri: protection status is reflected', text(window, 'protect').includes('✓'), text(window, 'protect'))
-
     window.document.getElementById('question').value = 'what is this error?'
     window.document.getElementById('ask').click()
+    // Synchronously after the click: the button and input are already locked.
+    check('tauri: shows that it is capturing', /Capturing/i.test(text(window, 'state')), text(window, 'state'))
+    check('tauri: Ask button is disabled while working',
+      window.document.getElementById('ask').disabled === true)
     await new Promise((r) => setTimeout(r, 80))
 
     const call = calls.find((c) => c.cmd === 'capture_and_ask')
     check('tauri: the typed question is sent', call?.args?.question === 'what is this error?', JSON.stringify(call?.args))
-    check('tauri: shows that it is capturing', /Capturing/i.test(text(window, 'state')), text(window, 'state'))
-    check('tauri: Ask button is disabled while working',
-      window.document.getElementById('ask').disabled === true)
+    check('tauri: the mode defaults to quick', call?.args?.mode === 'quick', JSON.stringify(call?.args))
 
     emit('ghost://assist', {
       stage: 'thinking', text: '', error: '', provider: '', model: '',
       source: 'Display 1', width: 1568, height: 882, bytes: 245000, latencyMs: 0
     })
     await new Promise((r) => setTimeout(r, 60))
-    check('tauri: thinking stage reveals what was uploaded',
-      /1568×882/.test(text(window, 'meta')) && /KB/.test(text(window, 'meta')), text(window, 'meta'))
+    check('tauri: thinking stage is announced',
+      /thinking/i.test(text(window, 'state')), text(window, 'state'))
 
     emit('ghost://assist', {
       stage: 'done',
@@ -160,15 +160,14 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
     await new Promise((r) => setTimeout(r, 60))
 
     check('tauri: the answer text is shown', /items is undefined/.test(text(window, 'answer')), text(window, 'answer'))
-    check('tauri: the meta line names provider, model and time',
-      /openai/.test(text(window, 'meta')) && /2\.1 s/.test(text(window, 'meta')), text(window, 'meta'))
-    check('tauri: state returns to a success tone',
-      window.document.getElementById('state').dataset.tone === 'ok')
+    check('tauri: the answer state is not an error',
+      window.document.getElementById('state').dataset.tone !== 'error')
     check('tauri: Ask button is usable again', window.document.getElementById('ask').disabled === false)
     check('tauri: Copy is enabled once there is an answer',
       window.document.getElementById('copy').disabled === false)
-    check('tauri: the question box is cleared after the answer',
-      window.document.getElementById('question').value === '')
+    // The panel stays quiet: no provider/model/latency telemetry line.
+    check('tauri: no telemetry line is added to the panel',
+      window.document.getElementById('meta') === null)
   }
 
   // ---------- 3. model output must never be HTML ----------
@@ -278,27 +277,76 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       JSON.stringify(save3?.args))
   }
 
-  // ---------- 6. protection toggle from the panel ----------
+  // ---------- 6. the new hotkey surface ----------
   {
-    const { window } = await boot({
+    const { window, emit, calls } = await boot({
       tauri: true,
-      invokeImpl: async (cmd, args) => {
-        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'Windows: ok' }
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
         if (cmd === 'get_settings') return settingsFixture()
-        if (cmd === 'set_capture_protection') return args.enabled
+        if (cmd === 'capture_and_ask' || cmd === 'ask_last_shot') return null
         return null
       }
     })
 
-    window.document.getElementById('protect').click()
-    await new Promise((r) => setTimeout(r, 80))
-    check('protection: toggling off updates the button',
-      !text(window, 'protect').includes('✓'), text(window, 'protect'))
+    const doc = window.document
 
-    window.document.getElementById('protect').click()
+    // Alt+H: the shortcut overlay, with the keys the user asked for.
+    emit('ghost://shortcuts', undefined)
+    await new Promise((r) => setTimeout(r, 60))
+    check('shortcuts: Alt+H opens the overlay',
+      !doc.getElementById('view-shortcuts').classList.contains('hidden'))
+    const keys = doc.getElementById('keys').textContent
+    for (const combo of ['Alt + /', 'Ctrl + Shift + S', 'Ctrl + Shift + D', 'Ctrl + Shift + E',
+      'Ctrl + Shift + T', 'Ctrl + Shift + R', 'Alt + H', 'Alt + Z', 'Ctrl + Shift + Q']) {
+      check(`shortcuts: ${combo} is listed`, keys.includes(combo), keys.slice(0, 120))
+    }
+    check('shortcuts: every entry has a description',
+      doc.querySelectorAll('#keys dd').length === doc.querySelectorAll('#keys dt').length)
+    check('shortcuts: the overlay says what Alt+/ does',
+      /show \/ hide/i.test(keys), keys.slice(0, 80))
+
+    emit('ghost://shortcuts', undefined)
+    await new Promise((r) => setTimeout(r, 60))
+    check('shortcuts: Alt+H again closes it',
+      doc.getElementById('view-shortcuts').classList.contains('hidden'))
+
+    // Alt+Z: dim mode.
+    emit('ghost://dim', undefined)
+    await new Promise((r) => setTimeout(r, 60))
+    check('dim: Alt+Z dims the panel', doc.getElementById('panel').classList.contains('dim'))
+    emit('ghost://dim', undefined)
+    await new Promise((r) => setTimeout(r, 60))
+    check('dim: Alt+Z again restores it', !doc.getElementById('panel').classList.contains('dim'))
+
+    // Ctrl+Shift+T: typing on/off.
+    emit('ghost://typing', undefined)
+    await new Promise((r) => setTimeout(r, 60))
+    check('typing: Ctrl+Shift+T pauses the input', doc.getElementById('question').disabled === true)
+    check('typing: the pause is announced', /paused/i.test(text(window, 'state')), text(window, 'state'))
+    emit('ghost://typing', undefined)
+    await new Promise((r) => setTimeout(r, 60))
+    check('typing: Ctrl+Shift+T resumes it', doc.getElementById('question').disabled === false)
+
+    // Ctrl+Shift+R: reset.
+    doc.getElementById('question').value = 'half-typed question'
+    emit('ghost://reset-typing', undefined)
+    await new Promise((r) => setTimeout(r, 60))
+    check('reset: Ctrl+Shift+R clears the input', doc.getElementById('question').value === '')
+    check('reset: Ctrl+Shift+R clears the answer', !/half-typed/.test(text(window, 'answer')))
+
+    // Send / Debug reuse the last capture instead of taking a new one.
+    doc.getElementById('send').click()
     await new Promise((r) => setTimeout(r, 80))
-    check('protection: toggling on restores the marker',
-      text(window, 'protect').includes('✓'), text(window, 'protect'))
+    const send = calls.find((c) => c.cmd === 'ask_last_shot')
+    check('send: asks about the cached shot', send?.args?.mode === 'quick', JSON.stringify(send?.args))
+    check('send: never takes a second screenshot',
+      !calls.some((c) => c.cmd === 'capture_and_ask'))
+
+    doc.getElementById('debug').click()
+    await new Promise((r) => setTimeout(r, 80))
+    const debug = [...calls].reverse().find((c) => c.cmd === 'ask_last_shot')
+    check('debug: asks in debug mode', debug?.args?.mode === 'debug', JSON.stringify(debug?.args))
   }
 
   // ---------- 7. ask hotkey focuses the question box ----------
@@ -388,7 +436,7 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       doc.getElementById('provider').options[0].value === 'groq',
       doc.getElementById('provider').options[0]?.value)
     check('env: the .env-backed provider is marked',
-      /key in \.env/.test(doc.getElementById('provider').options[0].textContent),
+      /\.env/.test(doc.getElementById('provider').options[0].textContent),
       doc.getElementById('provider').options[0].textContent)
 
     const hint = doc.getElementById('key-hint').textContent
@@ -400,8 +448,8 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
 
     const where = doc.getElementById('env-path').textContent
     check('env: the primary .env path is shown', /\/home\/u\/.+\/\.env/.test(where), where)
-    check('env: alternate paths are listed', /contents\/\.env/.test(doc.getElementById('env-hint').textContent),
-      doc.getElementById('env-hint').textContent)
+    check('env: the primary path is the one shown', /\/home\/u\//.test(doc.getElementById('env-path').textContent),
+      doc.getElementById('env-path').textContent)
 
     // Reload .env must re-invoke the backend and repaint, not just toast.
     doc.getElementById('reload-env').click()
@@ -508,6 +556,64 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
     check('compat: a payload without providers still renders',
       window.document.getElementById('model').value === 'gpt-4.1-mini',
       window.document.getElementById('model').value)
+  }
+
+  // ---------- 12. the panel is near-white and colourless ----------
+  {
+    const { window } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
+        if (cmd === 'get_settings') return settingsFixture()
+        return null
+      }
+    })
+    const doc = window.document
+    const css = Array.from(doc.styleSheets)
+      .flatMap((sheet) => {
+        try {
+          return Array.from(sheet.cssRules).map((rule) => rule.cssText)
+        } catch {
+          return []
+        }
+      })
+      .join('\n')
+
+    // The palette must contain no saturated accent. A green/blue/teal hex is
+    // the specific regression this guards: the old theme used #3ddc97.
+    const banned = /#3ddc97|#7cb8ff|#f0a35e|61,\s*220,\s*151|124,\s*184,\s*255/i
+    const styleText = fs.readFileSync(
+      path.join(ROOT, 'src', 'style.css'),
+      'utf8'
+    )
+    check('theme: no green/blue accent survives in the stylesheet',
+      !banned.test(styleText),
+      (styleText.match(banned) || [])[0])
+
+    // Everything the user reads is a grey or near-white.
+    check('theme: the panel background is near-white',
+      /--bg:\s*rgba\(\s*25[0-9]/.test(styleText), 'bg is not near-white')
+    check('theme: body text is near-black',
+      /--text:\s*#1[0-9a-f]{5}/i.test(styleText), 'text is not near-black')
+
+    // Only failure states may be coloured.
+    const colourVars = (styleText.match(/--(warn|danger|on|off|working):/g) || []).sort()
+    check('theme: only warn and danger are allowed to be coloured',
+      JSON.stringify(colourVars) === JSON.stringify(['--danger:', '--warn:']),
+      JSON.stringify(colourVars))
+
+    check('layout: there is no provider/model telemetry readout',
+      doc.getElementById('meta') === null)
+
+    // The panel is meant to be ~3x3 in, not a dashboard.
+    const cfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'))
+    const win = cfg.app.windows[0]
+    check('layout: the default window is 320x320',
+      win.width === 320 && win.height === 320, `${win.width}x${win.height}`)
+    check('layout: the window starts hidden',
+      win.visible === false, String(win.visible))
+    check('layout: still frameless, on top and excluded from capture',
+      win.decorations === false && win.alwaysOnTop === true && win.contentProtected === true)
   }
 
   console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

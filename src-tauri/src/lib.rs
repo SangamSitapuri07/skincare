@@ -230,29 +230,54 @@ fn shortcut_from(text: &str) -> Option<Shortcut> {
     text.parse::<Shortcut>().ok()
 }
 
-/// The whole hotkey table, registered on startup and after settings changes.
+/// The hotkey table, registered on startup and after settings changes.
 ///
-/// Fixed actions (hide / protect / summon) plus the two user-configurable ones
-/// (screenshot-and-ask). Matching on `Code` rather than a formatted string
-/// means changing an accelerator cannot silently rewire an action.
+/// Every entry is fixed except capture and ask, which the user can rebind.
+/// `Alt`-based single letters are used for the "no capture" actions, and
+/// `Ctrl+Shift` for anything that touches the screen or the model, so a
+/// reflexive Ctrl+X in another app cannot fire a capture.
 fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str)> {
-    let mut table = Vec::new();
+    let mut table: Vec<(Shortcut, &'static str)> = Vec::new();
 
-    if let Some(s) = shortcut_from(&stored.capture_hotkey) {
-        table.push((s, "capture"));
-    }
-    if let Some(s) = shortcut_from(&stored.ask_hotkey) {
-        table.push((s, "ask"));
-    }
-    if let Some(s) = shortcut_from("CommandOrControl+Shift+G") {
-        table.push((s, "hide"));
-    }
-    if let Some(s) = shortcut_from("CommandOrControl+Shift+P") {
-        table.push((s, "protect"));
-    }
-    if let Some(s) = shortcut_from("CommandOrControl+Shift+Space") {
-        table.push((s, "summon"));
-    }
+    // First registration wins. This matters because the user's capture hotkey
+    // defaults to the same combination as the fixed entry below; registering
+    // both would make the second `RegisterHotKey` fail and log a spurious
+    // error on every launch.
+    let mut add = |accel: &str, action: &'static str| {
+        match shortcut_from(accel) {
+            Some(s) if !table.iter().any(|(existing, _)| *existing == s) => {
+                table.push((s, action));
+            }
+            Some(_) => {}
+            None => eprintln!("ghost-panel: ignoring unparsable hotkey '{accel}' for {action}"),
+        }
+    };
+
+    // User-rebindable.
+    add(&stored.capture_hotkey, "capture");
+    add(&stored.ask_hotkey, "ask");
+
+    // The single toggle: same key raises and dismisses the panel.
+    add("Alt+/", "toggle");
+
+    // Screenshot pipeline.
+    add("CommandOrControl+Shift+S", "capture");
+    add("CommandOrControl+Shift+D", "send");
+    add("CommandOrControl+Shift+E", "debug");
+
+    // Session controls.
+    add("CommandOrControl+Shift+T", "typing");
+    add("CommandOrControl+Shift+R", "reset-typing");
+
+    // Appearance and help.
+    add("Alt+H", "shortcuts");
+    add("Alt+Z", "dim");
+
+    // Escape hatches.
+    add("CommandOrControl+Shift+G", "hide");
+    add("CommandOrControl+Shift+P", "protect");
+    add("CommandOrControl+Shift+Space", "summon");
+    add("CommandOrControl+Shift+Q", "quit");
 
     table
 }
@@ -260,14 +285,10 @@ fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str
 /// Which action a pressed shortcut maps to, resolved from the current settings
 /// so an edited hotkey takes effect without re-registering handlers.
 fn action_for(app: &AppHandle, shortcut: Shortcut) -> &'static str {
-    // Fixed actions first: if a user picks a hotkey that collides with one of
-    // these, the app should not silently shadow its own anti-panic controls.
-    for (candidate, action) in hotkeys_for(&settings::StoredSettings::default()) {
-        if candidate == shortcut && action != "capture" && action != "ask" {
-            return action;
-        }
-    }
-
+    // One table, one pass. The fixed entries are registered after the user's
+    // own two, and `hotkeys_for` drops duplicates keeping the first, so a
+    // rebind to, say, Ctrl+Shift+Q silently wins over the quit shortcut rather
+    // than firing both.
     let (stored, _) = assist::load_settings(app);
     for (candidate, action) in hotkeys_for(&stored) {
         // `Shortcut` compares mods + key, ignoring the `repeat` flag.
@@ -285,14 +306,44 @@ fn dispatch(app: &AppHandle, action: &str) {
             let (stored, _) = assist::load_settings(app);
             assist::run(app.clone(), stored.quick_question);
         }
+        // Re-ask about the pixels already captured, no second screenshot.
+        "send" => assist::ask_last(app, providers::Mode::Quick),
+        "debug" => assist::ask_last(app, providers::Mode::DebugCode),
         // Summon the panel with the question box ready, so the user can type
         // the question instead of always getting the default prompt.
         "ask" => assist::focus_question(app),
+        // One key that both raises and dismisses.
+        "toggle" => toggle_panel(app),
+        // View-only actions: the webview owns the state, Rust only asks.
+        "typing" => emit_only(app, panel::EVENT_TYPING),
+        "reset-typing" => emit_only(app, panel::EVENT_RESET),
+        "shortcuts" => emit_only(app, panel::EVENT_SHORTCUTS),
+        "dim" => emit_only(app, panel::EVENT_DIM),
         "hide" => panel::panic_hide(app),
         "protect" => toggle_protection(app),
         "summon" => panel::summon(app),
+        "quit" => app.exit(0),
         _ => {}
     }
+}
+
+/// Raise the panel if it is hidden, dismiss it if it is visible.
+///
+/// Reading the real visibility each time (rather than keeping a flag) means
+/// the hotkey stays correct even if the window is hidden by the close button,
+/// the tray menu or the panic-hide key.
+fn toggle_panel(app: &AppHandle) {
+    let Some(window) = panel::panel(app) else { return };
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+    } else {
+        panel::summon(app);
+    }
+}
+
+fn emit_only(app: &AppHandle, event: &str) {
+    use tauri::Emitter;
+    let _ = app.emit(event, ());
 }
 
 /// Register every shortcut, replacing whatever was registered before.
@@ -367,6 +418,8 @@ fn save_settings(app: AppHandle, patch: settings::SettingsPatch) -> Result<setti
 pub fn run() {
     tauri::Builder::default()
         .manage(ProtectionState::default())
+        // Holds the last screenshot in memory for the send/debug hotkeys.
+        .manage(assist::LastShot::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -398,6 +451,9 @@ pub fn run() {
             arm_hotkeys(&handle);
             report_env(&handle);
 
+            // Nothing on screen until the user asks for it.
+            panel::start_hidden(&handle);
+
             // The flag is set on every platform (harmless where ignored), but
             // the toggle only starts ON where exclusion actually happens.
             if let Some(window) = app.get_webview_window(panel::PANEL) {
@@ -420,6 +476,7 @@ pub fn run() {
             start_drag,
             copy_answer,
             assist::capture_and_ask,
+            assist::ask_last_shot,
             assist::ask_about_file,
             assist::get_settings,
             assist::reload_env,
@@ -467,4 +524,99 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
     builder.build(app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actions() -> Vec<&'static str> {
+        hotkeys_for(&settings::StoredSettings::default())
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect()
+    }
+
+    /// Every key the user asked for must actually be registered. This catches
+    /// a typo in an accelerator before a user does, because `shortcut_from`
+    /// returns `None` silently for a string the parser rejects.
+    #[test]
+    fn the_whole_hotkey_table_parses() {
+        let table = hotkeys_for(&settings::StoredSettings::default());
+        // The default capture hotkey is also listed as a fixed entry, and
+        // duplicates are dropped, so 2 + 12 - 1.
+        assert_eq!(table.len(), 13, "got: {:?}", actions());
+    }
+
+    #[test]
+    fn every_action_the_user_asked_for_is_present() {
+        let present = actions();
+        for expected in [
+            "capture",
+            "send",
+            "debug",
+            "typing",
+            "reset-typing",
+            "shortcuts",
+            "dim",
+            "quit",
+            "toggle",
+        ] {
+            assert!(present.contains(&expected), "{expected} is missing: {present:?}");
+        }
+    }
+
+    #[test]
+    fn no_two_hotkeys_share_a_combination() {
+        let table = hotkeys_for(&settings::StoredSettings::default());
+        for (i, (a, action_a)) in table.iter().enumerate() {
+            for (b, action_b) in table.iter().skip(i + 1) {
+                assert_ne!(
+                    a, b,
+                    "both {action_a} and {action_b} claim the same key; the second \
+                     registration would fail at runtime"
+                );
+            }
+        }
+    }
+
+    /// Alt+`/` is the primary toggle, and the parser only accepts a fixed set
+    /// of key names, so this is worth pinning.
+    #[test]
+    fn the_toggle_key_is_alt_slash() {
+        let toggle = hotkeys_for(&settings::StoredSettings::default())
+            .into_iter()
+            .find(|(_, action)| *action == "toggle")
+            .map(|(shortcut, _)| shortcut)
+            .expect("toggle must be registered");
+        // `Display` is modifiers lowercase, then the `Code` name verbatim:
+        // "alt+" + "Slash".
+        assert_eq!(toggle.to_string(), "alt+Slash");
+    }
+
+    #[test]
+    fn a_rebind_wins_over_a_fixed_shortcut_without_duplicating_it() {
+        let mut stored = settings::StoredSettings::default();
+        // Steal Ctrl+Shift+D, which the fixed table uses for "send".
+        stored.capture_hotkey = "CommandOrControl+Shift+D".into();
+        let table = hotkeys_for(&stored);
+
+        let capture = table
+            .iter()
+            .find(|(_, action)| *action == "capture")
+            .expect("capture must still be registered");
+        assert_eq!(capture.0.to_string(), "shift+control+KeyD");
+
+        // `send` must have given up the combination rather than colliding.
+        assert!(
+            !table.iter().any(|(s, action)| *action == "send" && *s == capture.0),
+            "send kept a combination the user rebound to capture"
+        );
+        // And no duplicate combinations exist anywhere in the result.
+        for (i, (a, _)) in table.iter().enumerate() {
+            for (b, _) in table.iter().skip(i + 1) {
+                assert_ne!(a, b);
+            }
+        }
+    }
 }

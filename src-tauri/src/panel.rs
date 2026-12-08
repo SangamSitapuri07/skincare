@@ -16,6 +16,13 @@ pub const PANEL: &str = "main";
 /// Sent to the UI when protection changes, whichever side changed it.
 pub const EVENT_PROTECTION: &str = "ghost://protection";
 
+/// View-only commands from the hotkey table. Rust owns the key registration;
+/// the webview owns what these look like, so these are pure notifications.
+pub const EVENT_TYPING: &str = "ghost://typing";
+pub const EVENT_RESET: &str = "ghost://reset-typing";
+pub const EVENT_SHORTCUTS: &str = "ghost://shortcuts";
+pub const EVENT_DIM: &str = "ghost://dim";
+
 pub fn panel(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(PANEL)
 }
@@ -28,6 +35,19 @@ pub fn summon(app: &AppHandle) {
     }
     let _ = window.unminimize();
     let _ = window.set_focus();
+}
+
+/// Start with the panel hidden.
+///
+/// The app is meant to be invisible until asked for: it registers its hotkeys,
+/// sits in the tray, and shows nothing at all on launch. `visible: false` in
+/// the window config is the real setting; this makes it explicit at runtime
+/// too, because a hidden-at-start window is the one behaviour a user is most
+/// likely to read as "it did not launch".
+pub fn start_hidden(app: &AppHandle) {
+    if let Some(window) = panel(app) {
+        let _ = window.hide();
+    }
 }
 
 /// The escape hatch: get the window off screen entirely. Works on every
@@ -67,14 +87,17 @@ pub fn with_panel_hidden<T>(app: &AppHandle, run: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Clamp the panel to a sane size for its content, growing it when an answer is
-/// long enough to need scrolling. Keeps the user's current position.
+/// Grow the panel when an answer needs scrolling, never shrink it.
+///
+/// The panel is deliberately small (~3x3 in); this only nudges it taller when
+/// the model returns more text than fits, and it respects a size the user set
+/// by hand.
 pub fn ensure_height(app: &AppHandle, wanted: f64) {
     let Some(window) = panel(app) else { return };
 
     let scale = window.scale_factor().unwrap_or(1.0);
     let factor = if scale > 0.0 { scale } else { 1.0 };
-    let target = wanted.clamp(280.0, 900.0);
+    let target = wanted.clamp(200.0, 620.0);
 
     let current = window
         .inner_size()
@@ -108,7 +131,7 @@ pub fn resize(app: &AppHandle, width: f64, height: f64, from: &str) -> Result<()
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let factor = if scale > 0.0 { scale } else { 1.0 };
 
-    let target_w = width.max(300.0);
+    let target_w = width.max(260.0);
     let target_h = height.max(220.0);
 
     if from == "left" {

@@ -1,6 +1,6 @@
 [package]
 name = "ghost-panel"
-version = "0.3.0"
+version = "0.4.0"
 description = "Hotkey screenshot to Groq or Gemini, answered in a panel recorders cannot see"
 authors = ["SangamSitapuri07"]
 edition = "2021"

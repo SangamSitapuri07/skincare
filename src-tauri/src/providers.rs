@@ -11,11 +11,25 @@
 use serde::{Deserialize, Serialize};
 
 /// How the user asks a question with the screenshot.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub enum Mode {
     /// No typing: read the screen and answer in a short, useful way.
     #[default]
     Quick,
+    /// Read the visible code, name the bug and give the fix. A separate mode
+    /// rather than a longer question because the instruction is the whole
+    /// difference, and the user should not have to type it every time.
+    DebugCode,
+}
+
+impl Mode {
+    /// Parse the string used by commands and hotkeys.
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "debug" | "debug-code" | "DebugCode" => Mode::DebugCode,
+            _ => Mode::Quick,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,10 +179,18 @@ pub fn ask(
 ///
 /// The screenshot itself is the user's content, so the prompt states the
 /// privacy contract explicitly instead of leaving the model to invent one.
-fn build_prompt(question: &str, _mode: &Mode, extra: &str) -> String {
+fn build_prompt(question: &str, mode: &Mode, extra: &str) -> String {
     let mut prompt = String::new();
 
-    if question.trim().is_empty() {
+    if matches!(mode, Mode::DebugCode) {
+        prompt.push_str(
+            "You are looking at a screenshot of my screen containing code. Read only what is \
+             visible. Give me, compactly: (1) the bug or the thing that will break, with the \
+             line it is on, (2) the corrected snippet, (3) one sentence on why. Skip preamble, \
+             do not restate the code that is already correct, and if the code looks fine say so \
+             in one line instead of inventing a problem.",
+        );
+    } else if question.trim().is_empty() {
         prompt.push_str(
             "You are looking at a screenshot of my screen. Tell me the single most useful thing \
              about it, briefly. If it shows an error, explain the cause and the fix. If it shows \
@@ -194,6 +216,8 @@ fn build_prompt(question: &str, _mode: &Mode, extra: &str) -> String {
 
     prompt
 }
+
+
 
 fn base_url(settings: &ProviderSettings, fallback: &str) -> String {
     settings
@@ -560,6 +584,32 @@ mod tests {
         let p = build_prompt("what is this error?", &Mode::Quick, "");
         assert!(p.contains("only what is visible"));
         assert!(p.contains("My question: what is this error?"));
+    }
+
+    #[test]
+    fn debug_mode_asks_for_a_fix_not_a_summary() {
+        let p = build_prompt("", &Mode::DebugCode, "");
+        assert!(p.contains("corrected snippet"), "{p}");
+        assert!(p.contains("the bug"), "{p}");
+        assert!(!p.contains("single most useful thing"), "debug must not fall back to Quick");
+        // Still carries the guardrail against inventing a bug that is not there.
+        assert!(p.contains("inventing a problem"), "{p}");
+    }
+
+    #[test]
+    fn debug_mode_still_honours_a_typed_question() {
+        let p = build_prompt("why is this null?", &Mode::DebugCode, "");
+        assert!(p.contains("My question: why is this null?"), "{p}");
+    }
+
+    #[test]
+    fn mode_ids_are_stable_for_commands_and_hotkeys() {
+        assert!(matches!(Mode::from_id("debug"), Mode::DebugCode));
+        assert!(matches!(Mode::from_id("debug-code"), Mode::DebugCode));
+        // Anything unknown must stay on the default rather than erroring: a
+        // stale hotkey should still produce an answer.
+        assert!(matches!(Mode::from_id(""), Mode::Quick));
+        assert!(matches!(Mode::from_id("whatever"), Mode::Quick));
     }
 
     #[test]

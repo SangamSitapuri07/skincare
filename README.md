@@ -30,7 +30,7 @@ Ctrl/Cmd+Shift+A  ─►  panel appears, question box focused, type then Enter
 | **Panel invisible to recorders** | On Windows 10 2004+ the panel is marked `WDA_EXCLUDEFROMCAPTURE`, so OBS, Zoom, Teams, Meet, PrintScreen and the Snipping Tool show the desktop behind it — not it, and not a black box. |
 | **Groq by default** | `GROQ_API_KEY` in a `.env` file is all it needs. Gemini, OpenAI and Anthropic are one line away. The key never reaches the webview. |
 | **Answer in place** | Streaming stage updates ("capturing", "thinking"), the answer, the model and latency, a Copy button, and exactly how many KB were uploaded. |
-| **Escape hatch** | `Ctrl/Cmd+Shift+G` hides the panel instantly, `Ctrl/Cmd+Shift+Space` summons it, the tray icon always brings it back. |
+| **Runs in the background** | Nothing on screen at launch. `Alt+/` raises the panel, `Alt+/` dismisses it, the tray icon always brings it back. |
 
 ### Provider support
 
@@ -163,7 +163,7 @@ npm run build   # tauri build — installer in src-tauri/target/release/bundle
 Frontend-only checks (no Rust, no API key, no browser):
 
 ```bash
-npm run check   # typecheck + build + 56 behaviour checks
+npm run check   # typecheck + build + 84 behaviour checks
 ```
 
 Rust unit tests cover the parts that are pure logic — downscaling, prompt
@@ -183,13 +183,49 @@ cd src-tauri && cargo test
 
 ### Hotkeys
 
+The app launches **with nothing on screen**. `Alt+/` is the only way in, and the
+same key dismisses it.
+
 | Keys | Action |
 | --- | --- |
-| `Ctrl/Cmd + Shift + S` | Capture the screen and ask (configurable) |
-| `Ctrl/Cmd + Shift + A` | Bring the panel up with the question box focused, so you can type first (configurable) |
-| `Ctrl/Cmd + Shift + G` | Hide the panel entirely — works on every platform |
-| `Ctrl/Cmd + Shift + P` | Toggle panel invisibility |
+| `Alt + /` | **Show / hide the panel.** Raise it, or dismiss it if it is up. |
+| `Ctrl/Cmd + Shift + S` | Capture the screen and ask (rebindable) |
+| `Ctrl/Cmd + Shift + D` | Send the last capture to the AI — no second screenshot |
+| `Ctrl/Cmd + Shift + E` | Debug the code on screen: bug, line, corrected snippet |
+| `Ctrl/Cmd + Shift + T` | Start / pause typing into the question box |
+| `Ctrl/Cmd + Shift + R` | Reset the question box and the answer |
+| `Alt + H` | The shortcut list, in the panel |
+| `Alt + Z` | Dim mode — fade the panel to read what is underneath |
+| `Ctrl/Cmd + Shift + Q` | Quit |
+| `Ctrl/Cmd + Shift + A` | Bring the panel up with the question box focused (rebindable) |
+| `Ctrl/Cmd + Shift + G` | Hide — same as `Alt+/`, kept because it is muscle memory |
+| `Ctrl/Cmd + Shift + P` | Toggle recording invisibility |
 | `Ctrl/Cmd + Shift + Space` | Summon the panel |
+
+`Ctrl+Shift+D` and `Ctrl+Shift+E` reuse the screenshot you already took rather
+than capturing again. That is deliberate: if you looked at a frame and decided
+to ask something else about it, sending a *new* frame would answer a different
+question than the one you were looking at. Nothing is cached to disk — the last
+frame lives in memory only, and only until the app exits.
+
+### A note on `Alt` hotkeys
+
+`RegisterHotKey` does not swallow the keystroke. When you press `Alt+/`, the
+focused app **also** receives `Alt+/` — usually harmless, but if an app you use
+has an `Alt+/` binding, you will trigger both. `Ctrl+Shift` combinations have the
+same property. This is a Windows constraint on registered hotkeys, not something
+this app can suppress without installing a low-level keyboard hook — which is
+exactly the mechanism anti-cheat flags, so it is not an option here.
+
+### The panel
+
+It is deliberately small (320×320 by default, ~3.3 in) and near-white with no
+accent colour: a text box, an answer, and three buttons. There is no provider
+name, model name or latency readout on screen — that information is in Settings
+where you go to act on it, not in the panel you are trying to read.
+
+Only two things are ever coloured: a failed request and a missing key. A state
+you must notice is not the place to prove a point about monochrome.
 
 ---
 
@@ -208,7 +244,7 @@ src/
   main.ts       panels, views, answer rendering (text only), settings form
   tauri.ts      typed command wrappers; browser mode fails honestly
 tests/
-  ui.test.cjs   56 behaviour checks against the built bundle (jsdom)
+  ui.test.cjs   84 behaviour checks against the built bundle (jsdom)
 ```
 
 Details that were deliberate, not incidental:

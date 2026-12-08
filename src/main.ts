@@ -1,18 +1,21 @@
 import './style.css'
 import {
-  askAboutFile,
+  askLastShot,
   captureAndAsk,
   copyAnswer,
   getSettings,
   hidePanel,
   onAssist,
+  onDimToggle,
   onFocusQuestion,
   onProtectionChange,
+  onResetTyping,
+  onShortcutsToggle,
+  onTypingToggle,
   protectionStatus,
-  runningInTauri,
   reloadEnv,
+  runningInTauri,
   saveSettings,
-  setCaptureProtection,
   startDrag,
   resizePanel,
   type AssistEvent,
@@ -28,19 +31,20 @@ const $ = <T extends HTMLElement>(id: string): T => {
 }
 
 const panel = $<HTMLElement>('panel')
-const dot = $<HTMLElement>('dot')
 const state = $<HTMLElement>('state')
-const meta = $<HTMLElement>('meta')
 const answer = $<HTMLElement>('answer')
 const question = $<HTMLInputElement>('question')
 const askButton = $<HTMLButtonElement>('ask')
 const copyButton = $<HTMLButtonElement>('copy')
-const attachButton = $<HTMLButtonElement>('attach')
-const protectButton = $<HTMLButtonElement>('protect')
+const sendButton = $<HTMLButtonElement>('send')
+const debugButton = $<HTMLButtonElement>('debug')
 const hideButton = $<HTMLButtonElement>('hide')
 const settingsButton = $<HTMLButtonElement>('settings-button')
+const shortcutsButton = $<HTMLButtonElement>('shortcuts-button')
 const answerView = $<HTMLElement>('view-answer')
 const settingsView = $<HTMLElement>('view-settings')
+const shortcutsView = $<HTMLElement>('view-shortcuts')
+const keysList = $<HTMLElement>('keys')
 const toastEl = $<HTMLElement>('toast')
 
 const providerSelect = $<HTMLSelectElement>('provider')
@@ -59,13 +63,52 @@ const clearKeyButton = $<HTMLButtonElement>('clear-key')
 const saveSettingsButton = $<HTMLButtonElement>('save-settings')
 
 // ---------------------------------------------------------------------------
+// The key table shown by Alt+H
+// ---------------------------------------------------------------------------
+
+/**
+ * One source of truth for both binding display and documentation.
+ *
+ * Order matters: it is the order in the overlay, grouped by what the user is
+ * trying to do rather than by modifier.
+ */
+const SHORTCUTS: Array<{ keys: string; what: string }> = [
+  { keys: 'Alt + /', what: 'Show / hide this panel' },
+  { keys: 'Ctrl + Shift + S', what: 'Capture the screen and ask' },
+  { keys: 'Ctrl + Shift + D', what: 'Send the last capture to the AI' },
+  { keys: 'Ctrl + Shift + E', what: 'Debug the code on screen' },
+  { keys: 'Ctrl + Shift + T', what: 'Start / pause typing' },
+  { keys: 'Ctrl + Shift + R', what: 'Reset the question box' },
+  { keys: 'Alt + H', what: 'These shortcuts' },
+  { keys: 'Alt + Z', what: 'Dim mode' },
+  { keys: 'Ctrl + Shift + Q', what: 'Quit' },
+  { keys: 'Ctrl + Shift + G', what: 'Hide (same as Alt + /)' },
+  { keys: 'Ctrl + Shift + P', what: 'Toggle recording invisibility' },
+  { keys: 'Ctrl + Space', what: 'Bring the panel back' }
+]
+
+function renderShortcuts(): void {
+  keysList.replaceChildren(
+    ...SHORTCUTS.flatMap((entry) => {
+      const dt = document.createElement('dt')
+      dt.textContent = entry.keys
+      const dd = document.createElement('dd')
+      dd.textContent = entry.what
+      return [dt, dd]
+    })
+  )
+}
+
+// ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
 
-let protectedOn = false
 let busy = false
 let lastAnswer = ''
 let clearKeyPending = false
+let typingPaused = false
+/** True once the backend has announced a stage for the current request. */
+let stageSeen = false
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -80,32 +123,27 @@ function renderText(target: HTMLElement, text: string): void {
   target.append(p)
 }
 
-/** "1.2 MB → 240 KB" so the user sees what left the machine. */
-function formatUpload(bytes: number, width: number, height: number): string {
-  const kb = Math.max(1, Math.round(bytes / 1024))
-  return `${width}×${height} · ${kb} KB uploaded`
-}
-
 let toastTimer: number | undefined
 function toast(message: string, tone: 'info' | 'error' = 'info'): void {
   toastEl.textContent = message
   toastEl.classList.remove('hidden')
   toastEl.classList.toggle('error', tone === 'error')
   window.clearTimeout(toastTimer)
-  toastTimer = window.setTimeout(() => toastEl.classList.add('hidden'), 2600)
+  toastTimer = window.setTimeout(() => toastEl.classList.add('hidden'), 2400)
 }
 
-function setState(text: string, tone: 'idle' | 'working' | 'ok' | 'error' = 'idle'): void {
+function setState(text: string, tone: 'idle' | 'working' | 'error' = 'idle'): void {
   state.textContent = text
   state.dataset['tone'] = tone
-  dot.dataset['tone'] = tone
 }
 
 function setBusy(next: boolean): void {
   busy = next
   askButton.disabled = next
-  askButton.textContent = next ? '…' : 'Ask'
-  question.disabled = next
+  askButton.textContent = next ? '…' : 'Go'
+  question.disabled = next || typingPaused
+  sendButton.disabled = next
+  debugButton.disabled = next
 }
 
 // ---------------------------------------------------------------------------
@@ -115,98 +153,103 @@ function setBusy(next: boolean): void {
 async function startCapture(): Promise<void> {
   if (busy) return
   if (!runningInTauri) {
-    toast('A browser tab cannot read your screen. Run the desktop app.', 'error')
+    toast('A browser tab cannot read your screen.', 'error')
     return
   }
+  stageSeen = false
   setBusy(true)
-  setState('Capturing screen…', 'working')
-  meta.textContent = ''
+  setState('Capturing…', 'working')
   try {
     await captureAndAsk(question.value.trim())
   } catch (error) {
     setBusy(false)
     setState(String(error), 'error')
+    return
   }
+  // The command returns as soon as the work is queued; the pipeline reports
+  // back over `ghost://assist`. If that never arrives the panel must still be
+  // usable, so the guard is released here and re-armed by the next stage event.
+  if (!stageSeen) setBusy(false)
+}
+
+/** Ask about the pixels already captured, without taking a new screenshot. */
+async function resend(mode: 'quick' | 'debug'): Promise<void> {
+  if (busy) return
+  if (!runningInTauri) {
+    toast('Needs the desktop app.', 'error')
+    return
+  }
+  stageSeen = false
+  setBusy(true)
+  setState(mode === 'debug' ? 'Debugging…' : 'Sending…', 'working')
+  try {
+    await askLastShot(mode)
+  } catch (error) {
+    setBusy(false)
+    setState(String(error), 'error')
+    return
+  }
+  if (!stageSeen) setBusy(false)
 }
 
 function handleAssist(event: AssistEvent): void {
+  if (event.stage === 'capturing' || event.stage === 'thinking') stageSeen = true
   switch (event.stage) {
     case 'capturing':
       setBusy(true)
-      setState('Capturing screen…', 'working')
-      meta.textContent = 'no popup, no sound'
+      setState('Capturing…', 'working')
       break
     case 'thinking':
       setState('Thinking…', 'working')
-      meta.textContent = `${event.source} · ${formatUpload(event.bytes, event.width, event.height)}`
       break
     case 'done':
       setBusy(false)
       lastAnswer = event.text
       renderText(answer, event.text)
       copyButton.disabled = false
-      setState('Answer ready', 'ok')
-      meta.textContent = `${event.provider} · ${event.model} · ${(event.latencyMs / 1000).toFixed(1)} s · ${formatUpload(event.bytes, event.width, event.height)}`
-      question.value = ''
+      setState('Done', 'idle')
       break
     case 'error':
       setBusy(false)
       setState('Could not answer', 'error')
       renderText(answer, event.error)
-      meta.textContent = ''
       copyButton.disabled = true
       break
   }
 }
 
 // ---------------------------------------------------------------------------
-// Protection (recording invisibility)
+// Views
 // ---------------------------------------------------------------------------
 
-function renderProtection(enabled: boolean, support: string, error?: string | null): void {
-  protectedOn = enabled
-  dot.dataset['protected'] = String(enabled)
-  protectButton.setAttribute('aria-pressed', String(enabled))
-  protectButton.textContent = enabled ? 'Invisible ✓' : 'Invisible'
-  protectButton.classList.toggle('on', enabled)
-  protectButton.title = support
-  if (error) {
-    protectButton.title = `${support}\n\n${error}`
-    meta.textContent = error
-  }
+type View = 'answer' | 'settings' | 'shortcuts'
+
+function showView(which: View): void {
+  answerView.classList.toggle('hidden', which !== 'answer')
+  settingsView.classList.toggle('hidden', which !== 'settings')
+  shortcutsView.classList.toggle('hidden', which !== 'shortcuts')
+  settingsButton.classList.toggle('active', which === 'settings')
+  shortcutsButton.classList.toggle('active', which === 'shortcuts')
+  // Re-read on every open so a stale panel cannot show a key hint that no
+  // longer matches what is on disk.
+  if (which === 'settings') void loadSettings()
 }
 
-async function toggleProtection(): Promise<void> {
-  try {
-    const next = await setCaptureProtection(!protectedOn)
-    renderProtection(next, protectedOn ? 'off' : 'on')
-  } catch (error) {
-    // The backend keeps the previous state on failure, so mirror that.
-    renderProtection(protectedOn, '', String(error))
-    toast(String(error), 'error')
-  }
+function currentView(): View {
+  if (!settingsView.classList.contains('hidden')) return 'settings'
+  if (!shortcutsView.classList.contains('hidden')) return 'shortcuts'
+  return 'answer'
+}
+
+/** Open a view, or close it if it is already the one showing. */
+function toggleView(which: View): void {
+  showView(currentView() === which ? 'answer' : which)
 }
 
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
 
-function showView(which: 'answer' | 'settings'): void {
-  // Re-read on every open so a stale panel cannot show a key hint that no
-  // longer matches what is on disk.
-
-  answerView.classList.toggle('hidden', which !== 'answer')
-  settingsView.classList.toggle('hidden', which !== 'settings')
-  settingsButton.classList.toggle('active', which === 'settings')
-  if (which === 'settings') void loadSettings()
-}
-
-/**
- * Rebuild the provider dropdown from the backend list.
- *
- * The backend is the only place that knows which providers exist and which
- * `.env` variable each one reads, so the markup stays empty and this fills it.
- */
 function fillProviders(providers: ProviderOption[], selected: string): void {
   const wanted = providers.map((p) => p.id).join('|')
   if (providerSelect.dataset['built'] !== wanted) {
@@ -214,17 +257,14 @@ function fillProviders(providers: ProviderOption[], selected: string): void {
       ...providers.map((provider) => {
         const option = document.createElement('option')
         option.value = provider.id
-        // A provider whose key is already in .env needs no trip to settings,
-        // so say so inline rather than making the user check.
         option.textContent = provider.envHasKey
-          ? `${provider.label} — key in .env`
+          ? `${provider.label} · .env`
           : provider.label
         return option
       })
     )
     providerSelect.dataset['built'] = wanted
   }
-  // A settings file naming a provider we dropped must not blank the control.
   if (providers.some((p) => p.id === selected)) providerSelect.value = selected
 }
 
@@ -232,18 +272,17 @@ function fillProviders(providers: ProviderOption[], selected: string): void {
 function describeKey(settings: PublicSettings): string {
   const { configured, hint, source, envVariable, envFile } = settings.key
   if (source === 'env' && configured) {
-    const where = envFile || '.env'
-    return `Using ${envVariable || 'the API key'} from ${where}.`
+    return `${envVariable || 'key'} from ${envFile || '.env'}`
   }
   if (configured) {
-    return `A key ending in ${hint} is stored locally. Type a new one to replace it.`
+    return `Key ending ${hint} stored. Type a new one to replace it.`
   }
   const variable =
     settings.providers.find((p) => p.id === settings.provider)?.envKey || 'GROQ_API_KEY'
   const first = settings.envSearchPaths[0]
   return first
-    ? `No key yet. Put ${variable}=... in ${first}, then press Reload.`
-    : `No key yet. Put ${variable}=... in .env next to the app.`
+    ? `No key. Put ${variable}=… in ${first}`
+    : `No key. Put ${variable}=… in .env`
 }
 
 function fillSettings(settings: PublicSettings): void {
@@ -253,38 +292,30 @@ function fillSettings(settings: PublicSettings): void {
   providerSelect.value = settings.provider
   modelInput.value = settings.model
   modelInput.placeholder = settings.defaultModel || 'model id'
-  // Older settings files (or a partial backend response) must not blank the
-  // fields, so fall back per-field rather than trusting the whole object.
   targetSelect.value = settings.captureTarget === 'window' ? 'window' : 'display'
   captureHotkey.value = settings.captureHotkey || 'CommandOrControl+Shift+S'
   askHotkey.value = settings.askHotkey || 'CommandOrControl+Shift+A'
   apiKeyInput.value = ''
   keyHint.textContent = describeKey(settings)
   keyHint.dataset['warn'] = String(!settings.key.configured)
+
   const overrides = settings.envOverrides ?? []
   const envValues = settings.envValues ?? { model: '', baseUrl: '', prompt: '' }
   if (overrides.includes('model') && envValues.model) {
-    modelInput.placeholder = `overridden by .env: ${envValues.model}`
+    modelInput.placeholder = `.env: ${envValues.model}`
   }
   if (overrides.includes('systemPrompt') && envValues.prompt) {
-    systemPrompt.placeholder = `overridden by .env: ${envValues.prompt}`
+    systemPrompt.placeholder = `.env: ${envValues.prompt}`
   }
-  const envPaths = settings.envSearchPaths ?? []
-  envPath.textContent = envPaths.length
-    ? `API keys are read from ${envPaths[0]}`
-    : 'API keys are read from .env next to the app'
 
-  // Everything that qualifies the key, in one line, so the hint area does not
-  // grow a row per fact.
+  const envPaths = settings.envSearchPaths ?? []
+  envPath.textContent = envPaths.length ? `env: ${envPaths[0]}` : ''
+
   const notes: string[] = []
-  if (overrides.length) {
-    notes.push(
-      `.env overrides ${overrides.join(', ')} — edit .env to change them, not this form.`
-    )
-  }
-  if (envPaths.length > 1) notes.push(`Also checked: ${envPaths.slice(1).join(', ')}`)
-  envHint.textContent = notes.join(' ')
-  settingsPath.textContent = `Stored at ${settings.settingsPath}`
+  if (overrides.length) notes.push(`.env overrides ${overrides.join(', ')}`)
+  envHint.textContent = notes.join(' · ')
+
+  settingsPath.textContent = settings.settingsPath
   systemPrompt.value = settings.systemPrompt
   clearKeyPending = false
 }
@@ -298,16 +329,11 @@ async function loadSettings(): Promise<void> {
 async function save(): Promise<void> {
   saveSettingsButton.disabled = true
   try {
-    // Build the patch without undefined values: `exactOptionalPropertyTypes`
-    // distinguishes "absent" from "explicitly undefined", and the Rust side
-    // treats absent as "leave unchanged".
     const patch: SettingsPatch = {
       provider: providerSelect.value,
       model: modelInput.value.trim(),
       systemPrompt: systemPrompt.value,
-      captureTarget: targetSelect.value === 'window' ? 'window' : 'display',
-      // Remembered so the hotkey can repeat the same question later.
-      quickQuestion: question.value.trim()
+      captureTarget: targetSelect.value === 'window' ? 'window' : 'display'
     }
     const key = apiKeyInput.value.trim()
     if (key) patch.apiKey = key
@@ -317,10 +343,8 @@ async function save(): Promise<void> {
 
     const settings = await saveSettings(patch)
     fillSettings(settings)
-    captureHotkey.value = captureHotkey.value || 'CommandOrControl+Shift+S'
-    askHotkey.value = askHotkey.value || 'CommandOrControl+Shift+A'
     showView('answer')
-    toast('Settings saved')
+    toast('Saved')
   } catch (error) {
     toast(String(error), 'error')
   } finally {
@@ -337,30 +361,11 @@ question.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') void startCapture()
 })
 hideButton.addEventListener('click', () => void hidePanel())
-settingsButton.addEventListener('click', () =>
-  showView(answerView.classList.contains('hidden') ? 'answer' : 'settings')
-)
-protectButton.addEventListener('click', () => void toggleProtection())
-reloadEnvButton.addEventListener('click', async () => {
-  reloadEnvButton.disabled = true
-  try {
-    const settings = await reloadEnv()
-    if (!settings) {
-      toast('Only available in the desktop app', 'error')
-      return
-    }
-    fillSettings(settings)
-    toast(
-      settings.key.configured ? 'Found a key in .env' : 'No key found in .env',
-      settings.key.configured ? undefined : 'error'
-    )
-  } catch (error) {
-    toast(String(error), 'error')
-  } finally {
-    reloadEnvButton.disabled = false
-  }
-})
-attachButton.addEventListener('click', () => void askAboutFile())
+settingsButton.addEventListener('click', () => toggleView('settings'))
+shortcutsButton.addEventListener('click', () => toggleView('shortcuts'))
+sendButton.addEventListener('click', () => void resend('quick'))
+debugButton.addEventListener('click', () => void resend('debug'))
+
 copyButton.addEventListener('click', async () => {
   if (!lastAnswer) return
   try {
@@ -370,15 +375,34 @@ copyButton.addEventListener('click', async () => {
     toast(String(error), 'error')
   }
 })
+
+reloadEnvButton.addEventListener('click', async () => {
+  reloadEnvButton.disabled = true
+  try {
+    const settings = await reloadEnv()
+    if (!settings) {
+      toast('Needs the desktop app.', 'error')
+      return
+    }
+    fillSettings(settings)
+    toast(settings.key.configured ? 'Key loaded' : 'No key in .env', settings.key.configured ? 'info' : 'error')
+  } catch (error) {
+    toast(String(error), 'error')
+  } finally {
+    reloadEnvButton.disabled = false
+  }
+})
+
 clearKeyButton.addEventListener('click', () => {
   clearKeyPending = true
   apiKeyInput.value = ''
-  keyHint.textContent = 'The stored key will be deleted when you save.'
+  keyHint.textContent = 'Deleted on save.'
   keyHint.dataset['warn'] = 'true'
 })
+
 saveSettingsButton.addEventListener('click', () => void save())
 
-// Window dragging from the header
+// Window dragging from the header. Buttons inside the strip must not drag.
 for (const handle of Array.from(document.querySelectorAll<HTMLElement>('[data-drag]'))) {
   handle.addEventListener('mousedown', (event) => {
     if (event.button !== 0) return
@@ -387,9 +411,9 @@ for (const handle of Array.from(document.querySelectorAll<HTMLElement>('[data-dr
   })
 }
 
-// Edge resizing (frameless windows have no OS handles)
-const MIN_WIDTH = 300
-const MIN_HEIGHT = 220
+// Edge resizing: a frameless window has no OS handles.
+const MIN_WIDTH = 260
+const MIN_HEIGHT = 200
 for (const handle of Array.from(document.querySelectorAll<HTMLElement>('[data-resize]'))) {
   const from = handle.dataset['resize'] === 'left' ? 'left' : 'right'
   handle.addEventListener('pointerdown', (event) => {
@@ -403,7 +427,11 @@ for (const handle of Array.from(document.querySelectorAll<HTMLElement>('[data-re
     const onMove = (move: PointerEvent) => {
       const dx = move.screenX - startX
       const width = from === 'left' ? startWidth - dx : startWidth + dx
-      void resizePanel(Math.max(MIN_WIDTH, Math.round(width)), Math.max(MIN_HEIGHT, Math.round(startHeight)), from)
+      void resizePanel(
+        Math.max(MIN_WIDTH, Math.round(width)),
+        Math.max(MIN_HEIGHT, Math.round(startHeight)),
+        from
+      )
     }
     const onUp = () => {
       handle.removeEventListener('pointermove', onMove)
@@ -418,28 +446,65 @@ for (const handle of Array.from(document.querySelectorAll<HTMLElement>('[data-re
 }
 
 // ---------------------------------------------------------------------------
+// Hotkey reactions
+// ---------------------------------------------------------------------------
+
+/** Start / pause typing: disables the input rather than hiding the window. */
+function toggleTyping(): void {
+  typingPaused = !typingPaused
+  question.disabled = typingPaused || busy
+  if (!typingPaused) question.focus()
+  setState(typingPaused ? 'Typing paused' : 'Ready')
+}
+
+function resetTyping(): void {
+  question.value = ''
+  typingPaused = false
+  question.disabled = busy
+  renderText(answer, '')
+  answer.replaceChildren()
+  const p = document.createElement('p')
+  p.className = 'placeholder'
+  p.textContent = 'Reset. Press Ctrl+Shift+S to capture.'
+  answer.append(p)
+  copyButton.disabled = true
+  lastAnswer = ''
+  setState('Ready')
+}
+
+function toggleDim(): void {
+  panel.classList.toggle('dim')
+}
+
+// ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
 async function boot(): Promise<void> {
+  renderShortcuts()
+
   const status = await protectionStatus()
-  renderProtection(status.enabled, status.support, status.error)
-  if (!status.enabled && status.support) meta.textContent = status.support
+  // The protection state is no longer a badge on screen; it is a tooltip on
+  // the tray and the settings hint. The panel itself stays almost empty.
+  if (!status.enabled && status.support) hideButton.title = status.support
 
   const settings = await getSettings()
   if (settings) fillSettings(settings)
 
-  await onProtectionChange((payload) => renderProtection(payload.enabled, payload.support, payload.error))
+  await onProtectionChange((payload) => {
+    if (!payload.enabled && payload.support) hideButton.title = payload.support
+  })
   await onAssist(handleAssist)
   await onFocusQuestion(() => {
     showView('answer')
     question.focus()
   })
+  await onTypingToggle(toggleTyping)
+  await onResetTyping(resetTyping)
+  await onShortcutsToggle(() => toggleView('shortcuts'))
+  await onDimToggle(toggleDim)
 
-  setState('Ready', 'idle')
-  if (!runningInTauri) {
-    setState('Browser preview — capture needs the desktop app', 'idle')
-  }
+  if (!runningInTauri) setState('Browser preview')
   return Promise.resolve()
 }
 

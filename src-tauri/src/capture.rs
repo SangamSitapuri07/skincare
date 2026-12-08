@@ -24,6 +24,7 @@ const MAX_EDGE: u32 = 1568;
 const JPEG_QUALITY: u8 = 82;
 
 /// A captured screenshot, already encoded and base64'd for API bodies.
+#[derive(Clone)]
 pub struct Shot {
     pub jpeg: Vec<u8>,
     pub width: u32,
