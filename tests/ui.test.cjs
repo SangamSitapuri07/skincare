@@ -701,12 +701,36 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
     check('typer: the state names the character count',
       /42/.test(text(window, 'state')), text(window, 'state'))
 
+    // The Stop button is only available while armed.
+    check('typer: Stop appears while armed',
+      !doc.getElementById('stop').classList.contains('hidden'))
+    check('typer: the Type button says it will fire now',
+      /Type now/i.test(doc.getElementById('type').textContent),
+      doc.getElementById('type').textContent)
+
     // A second press fires; the marker clears.
     doc.getElementById('type').click()
     await new Promise((r) => setTimeout(r, 60))
     check('typer: a second press fires rather than re-arming', armCount === 2)
     check('typer: the armed marker clears after firing',
       !doc.getElementById('panel').classList.contains('armed'))
+    check('typer: Stop disappears once disarmed',
+      doc.getElementById('stop').classList.contains('hidden'))
+
+    // Stop leaves the mode without typing anything.
+    doc.getElementById('type').click()
+    await new Promise((r) => setTimeout(r, 60))
+    check('typer: re-armed before testing Stop',
+      doc.getElementById('panel').classList.contains('armed'))
+    const before = calls.filter((c) => c.cmd === 'arm_typer').length
+    doc.getElementById('stop').click()
+    await new Promise((r) => setTimeout(r, 60))
+    check('typer: Stop calls the backend cancel',
+      calls.some((c) => c.cmd === 'cancel_typer'))
+    check('typer: Stop clears the armed marker',
+      !doc.getElementById('panel').classList.contains('armed'))
+    check('typer: Stop does not itself fire a typing run',
+      calls.filter((c) => c.cmd === 'arm_typer').length === before)
 
     // A failure must not leave the panel looking armed.
     const failing = await boot({

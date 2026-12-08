@@ -1,6 +1,7 @@
 import './style.css'
 import {
   armTyper,
+  cancelTyper,
   captureAndAsk,
   captureStage,
   clearStaged,
@@ -43,6 +44,7 @@ const copyButton = $<HTMLButtonElement>('copy')
 const sendButton = $<HTMLButtonElement>('send')
 const debugButton = $<HTMLButtonElement>('debug')
 const typeButton = $<HTMLButtonElement>('type')
+const stopButton = $<HTMLButtonElement>('stop')
 const stageRow = $<HTMLElement>('stage-row')
 const stageCount = $<HTMLElement>('stage-count')
 const stageClear = $<HTMLButtonElement>('stage-clear')
@@ -87,8 +89,8 @@ const SHORTCUTS: Array<{ keys: string; what: string }> = [
   { keys: 'Ctrl + Shift + D', what: 'Send the staged screenshots to the AI' },
   { keys: 'Ctrl + Shift + E', what: 'Debug the code on screen' },
   { keys: 'Ctrl + Shift + M', what: 'Stage another screenshot (up to 3)' },
-  { keys: 'Ctrl + Shift + Y', what: 'Type the answer into the focused window' },
-  { keys: 'Ctrl + Shift + X', what: 'Cancel typing' },
+  { keys: 'Ctrl + Shift + Y', what: 'Auto-typer: press once to arm, again to type' },
+  { keys: 'Ctrl + Shift + X', what: 'Stop typing / leave auto-typer' },
   { keys: 'Ctrl + Shift + T', what: 'Start / pause typing' },
   { keys: 'Ctrl + Shift + R', what: 'Reset the question box' },
   { keys: 'Alt + H', what: 'These shortcuts' },
@@ -423,6 +425,7 @@ shortcutsButton.addEventListener('click', () => toggleView('shortcuts'))
 sendButton.addEventListener('click', () => void resend('quick'))
 addButton.addEventListener('click', () => void stageOne())
 typeButton.addEventListener('click', () => void toggleTyper())
+stopButton.addEventListener('click', () => void stopTyper())
 stageClear.addEventListener('click', async () => {
   await clearStaged()
   await refreshStaged()
@@ -550,19 +553,47 @@ function toggleDim(): void {
  * The panel marks itself while armed so the state is visible while the user
  * switches to the target window; the second press types.
  */
+/** Reflect typer state on the panel: border, labels, and the Stop button. */
+function setArmed(armed: boolean, chars = 0): void {
+  panel.classList.toggle('armed', armed)
+  stopButton.classList.toggle('hidden', !armed)
+  typeButton.textContent = armed ? 'Type now' : 'Type'
+  typeButton.title = armed
+    ? 'Type into the focused window (Ctrl+Shift+Y)'
+    : 'Type the answer (Ctrl+Shift+Y)'
+  if (armed) setState(`Armed: ${chars} chars`, 'idle')
+}
+
 async function toggleTyper(): Promise<void> {
   if (!runningInTauri) {
     toast('Needs the desktop app.', 'error')
     return
   }
   try {
+    const wasArmed = panel.classList.contains('armed')
     const chars = await armTyper()
-    const armed = panel.classList.toggle('armed')
-    setState(armed ? `Armed: ${chars} chars` : 'Ready', 'idle')
-    if (armed) toast('Focus the window, press Ctrl+Shift+Y again')
+    // `arm_typer` is a toggle in Rust as well, so mirror whichever way it went.
+    setArmed(!wasArmed, chars)
+    if (!wasArmed) {
+      toast('Armed — focus the window, then press Ctrl+Shift+Y')
+    } else {
+      toast('Typing…')
+    }
   } catch (error) {
-    panel.classList.remove('armed')
+    setArmed(false)
     setState(String(error), 'error')
+  }
+}
+
+/** Leave auto-typer mode without typing anything. */
+async function stopTyper(): Promise<void> {
+  try {
+    await cancelTyper()
+    setArmed(false)
+    setState('Typing cancelled', 'idle')
+    toast('Auto-typer off')
+  } catch (error) {
+    toast(String(error), 'error')
   }
 }
 

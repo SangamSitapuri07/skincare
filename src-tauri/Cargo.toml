@@ -47,3 +47,18 @@ enigo = { version = "0.2", default-features = false, features = ["xdo"] }
 # This feature is used for production builds or when a dev server is not specified.
 # DO NOT REMOVE!!
 custom-protocol = ["tauri/custom-protocol"]
+
+# Release profile.
+#
+# Not obfuscation — Rust has no meaningful equivalent — but it removes the
+# debugging aids that make reverse engineering trivial: symbol names, DWARF
+# debug info and panic locations that would otherwise name internal functions
+# and file paths in the shipped binary. `strip = "symbols"` alone typically
+# removes a third of the size and all of the readable function names.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+incremental = false

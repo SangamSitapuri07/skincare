@@ -444,7 +444,12 @@ pub fn send_staged(app: &AppHandle, question: String, mode: providers::Mode) {
 
     let app = app.clone();
     std::thread::spawn(move || {
-        let first = shots.first().expect("non-empty by construction");
+        // No `expect` in the live path: with `panic = "abort"` in the release
+        // profile a panic here would take the whole app down, not one thread.
+        let Some(first) = shots.first() else {
+            emit_error(&app, "Nothing to send.".into());
+            return;
+        };
         let mut thinking = AssistEvent::stage("thinking");
         thinking.source = first.source.clone();
         thinking.width = first.width;

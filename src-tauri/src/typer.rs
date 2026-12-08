@@ -70,12 +70,18 @@ impl Typer {
     }
 
     /// Cancel a pending run, or stop one that is in progress.
-    pub fn cancel(&self) {
-        CANCEL.store(true, Ordering::SeqCst);
-        self.armed.store(false, Ordering::SeqCst);
+    ///
+    /// Returns true if there was something to cancel, so the caller can decide
+    /// whether to show a message or just get out of the way.
+    pub fn cancel(&self) -> bool {
+        let had_something = self.armed.swap(false, Ordering::SeqCst);
+        if had_something {
+            CANCEL.store(true, Ordering::SeqCst);
+        }
         if let Ok(mut slot) = self.pending.lock() {
             *slot = None;
         }
+        had_something
     }
 
     /// The trigger key was pressed: type what is queued.

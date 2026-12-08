@@ -357,9 +357,19 @@ fn dispatch(app: &AppHandle, action: &str) {
 /// Reading the real visibility each time (rather than keeping a flag) means
 /// the hotkey stays correct even if the window is hidden by the close button,
 /// the tray menu or the panic-hide key.
+///
+/// Dismissing also disarms the typer. That is the safe coupling: the panel is
+/// the only place that shows "armed", so leaving it while armed would give the
+/// user an invisible state where a later keypress types a stale answer into
+/// whatever happens to be focused.
 fn toggle_panel(app: &AppHandle) {
     let Some(window) = panel::panel(app) else { return };
     if window.is_visible().unwrap_or(false) {
+        if let Some(typer) = app.try_state::<typer::Typer>() {
+            if typer.cancel() {
+                assist::notify(app, "Dismissed; typing disarmed.", false);
+            }
+        }
         let _ = window.hide();
     } else {
         panel::summon(app);

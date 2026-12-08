@@ -163,7 +163,7 @@ npm run build   # tauri build — installer in src-tauri/target/release/bundle
 Frontend-only checks (no Rust, no API key, no browser):
 
 ```bash
-npm run check   # typecheck + build + 101 behaviour checks
+npm run check   # typecheck + build + 108 behaviour checks
 ```
 
 Rust unit tests cover the parts that are pure logic — downscaling, prompt
@@ -253,6 +253,28 @@ Three limits worth knowing:
 The ceiling is 20,000 characters — long enough for any real answer, small enough
 that a misfire into the wrong window cannot paste a novel into a chat box.
 
+### Leaving auto-typer mode
+
+Auto-typing is a mode, and it is linked to the panel rather than floating free:
+
+| Action | Effect |
+| --- | --- |
+| `Ctrl/Cmd + Shift + X` | Cancel, armed or mid-run |
+| **Stop** button | Same thing, visible only while armed |
+| **Tray → Cancel typing** | Works while the panel is hidden |
+| `Alt + /` (dismiss the panel) | Disarms the typer and says so |
+
+That last row is the important one. The panel is the only place that shows
+"armed", so leaving it armed while the panel is hidden would create an invisible
+state where some later keypress types a stale answer into whatever happens to
+have focus. Dismissing therefore cancels — the coupling is deliberately in the
+safe direction, not the convenient one.
+
+What it will never type is anything except the model's answer. The text comes
+from `LastAnswer`, which is written in exactly two places (the single-shot and
+the multi-shot completion), so panel labels, error messages and hotkey notices
+cannot reach the typer.
+
 ### A note on `Alt` hotkeys
 
 `RegisterHotKey` does not swallow the keystroke. When you press `Alt+/`, the
@@ -290,7 +312,7 @@ src/
   main.ts       panels, views, answer rendering (text only), settings form
   tauri.ts      typed command wrappers; browser mode fails honestly
 tests/
-  ui.test.cjs   101 behaviour checks against the built bundle (jsdom)
+  ui.test.cjs   108 behaviour checks against the built bundle (jsdom)
 ```
 
 Details that were deliberate, not incidental:
@@ -351,6 +373,43 @@ uses `WDA_EXCLUDEFROMCAPTURE`, the quiet option, but test the recorders you
 actually use.
 
 ---
+
+## On reverse engineering
+
+You cannot make a desktop binary that cannot be reverse engineered. The question
+is what is left to find, and this project optimises for the thing that actually
+matters: **there is nothing in the binary worth extracting.**
+
+| Asset | Where it lives | In the shipped exe? |
+| --- | --- | --- |
+| API key | `.env` at runtime, held in memory per request | **No** |
+| Provider key names, prompts, endpoints | strings in the code | Yes — and they are not secrets |
+| Screenshots and answers | memory only, never written | **No** |
+
+The key is the only valuable thing, and it is deliberately not compiled in. If
+someone disassembles `GhostPanel.exe` they learn that it calls Groq's API and
+which prompt it uses — information the README already tells them.
+
+What *is* done, because it is free and real:
+
+- `[profile.release]` sets `strip = "symbols"`, `lto = true` and
+  `panic = "abort"`. This removes function names, debug info and panic source
+  paths from the binary — typically a third of the size. It raises the cost of
+  casual inspection.
+- No secrets in the frontend bundle either: the webview receives `gsk…abcd` plus
+  a file path, never the key.
+
+What is **not** done, and why:
+
+- **Obfuscation is not obfuscation on a compiled binary.** Tools that promise to
+  "protect" a Rust exe mostly rename symbols and add a packer. Any of them can
+  be undone by someone with a debugger and an afternoon, and packers are a
+  reliable way to get flagged by antivirus — you would trade a small increase in
+  effort for a large increase in suspicion.
+- **If you ever need real protection, it is server-side.** Run the API key behind
+  your own endpoint and ship the app with no key at all. That is the only design
+  where extracting the binary gains an attacker nothing, and it is why this
+  section is short: the architecture already made the question mostly moot.
 
 ## Compatibility
 
