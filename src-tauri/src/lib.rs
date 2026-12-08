@@ -494,26 +494,39 @@ fn emit_only(app: &AppHandle, event: &str) {
     let _ = app.emit(event, ());
 }
 
-/// Take the panel out of the taskbar and Alt-Tab, if the setting wants it.
+/// Put this window into the state the saved setting asks for.
 ///
-/// Safe to call repeatedly: the window style is computed from the current value
-/// rather than toggled, so a second call is a no-op.
+/// Called after every show, because `ShowWindow` resets the extended style on
+/// some Windows builds, and from the `Alt+N` toggle. Both directions are
+/// handled: the earlier version returned early when the setting was off, so
+/// turning it off wrote `hide_window: false` to disk and left
+/// `WS_EX_TOOLWINDOW` set until the next launch.
 #[cfg(windows)]
-fn apply_window_hiding(app: &AppHandle) {
-    let (stored, _) = assist::load_settings(app);
-    if !stored.hide_window {
-        return;
-    }
-    let Some(window) = app.get_webview_window(panel::PANEL) else {
+pub(crate) fn apply_hiding_to(window: &tauri::WebviewWindow) {
+    let Ok(h) = window.hwnd() else {
+        eprintln!("display-helper: no window handle for hiding");
         return;
     };
-    match window.hwnd() {
-        Ok(h) => {
-            if let Err(err) = hide::hide_window(h.0 as isize) {
-                eprintln!("display-helper: window hiding failed: {err}");
-            }
-        }
-        Err(err) => eprintln!("display-helper: no window handle for hiding: {err}"),
+    let hidden = assist::load_settings(window.app_handle()).0.hide_window;
+
+    let result = if hidden {
+        hide::hide_window(h.0 as isize)
+    } else {
+        hide::show_window_in_taskbar(h.0 as isize)
+    };
+
+    if let Err(err) = result {
+        eprintln!("display-helper: window hiding change failed: {err}");
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn apply_hiding_to(_window: &tauri::WebviewWindow) {}
+
+#[cfg(windows)]
+fn apply_window_hiding(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(panel::PANEL) {
+        apply_hiding_to(&window);
     }
 }
 

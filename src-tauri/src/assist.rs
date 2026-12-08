@@ -153,7 +153,7 @@ pub fn run_with_mode(app: AppHandle, question: String, mode: providers::Mode) {
     if !status.allowed {
         if let Some(window) = panel::panel(&app) {
             if !window.is_visible().unwrap_or(false) {
-                let _ = window.show();
+                panel::show_and_rehide(&window);
             }
         }
         emit_error(&app, status.message);
@@ -162,7 +162,7 @@ pub fn run_with_mode(app: AppHandle, question: String, mode: providers::Mode) {
 
     if let Some(window) = panel::panel(&app) {
         if !window.is_visible().unwrap_or(false) {
-            let _ = window.show();
+            panel::show_and_rehide(&window);
         }
     }
 

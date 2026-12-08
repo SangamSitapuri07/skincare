@@ -27,11 +27,35 @@ pub fn panel(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(PANEL)
 }
 
+/// Show the panel, then put the taskbar/Alt-Tab hiding back.
+///
+/// `ShowWindow` is documented to reset the extended window style on some
+/// Windows builds, which silently undoes `WS_EX_TOOLWINDOW`. Every path that
+/// shows the panel has to go through here rather than calling `show()`
+/// directly — a panel that reappears in Alt-Tab after the first summon is
+/// exactly the failure that produces.
+///
+/// The re-apply is best-effort by design: failing to set an extended style must
+/// never stop the panel from being shown, because the visible window is the
+/// user's only way back.
+pub(crate) pub(crate) fn show_and_rehide(window: &WebviewWindow) {
+    let _ = window.show();
+
+    // Respect the setting: with hiding turned off the panel belongs in the
+    // taskbar, and re-applying the style anyway would silently ignore a choice
+    // the user made with `Alt+N`.
+    #[cfg(windows)]
+    {
+        let _ = &window;
+        crate::apply_hiding_to(window);
+    }
+}
+
 /// Bring the panel back, or focus it if it is already visible.
 pub fn summon(app: &AppHandle) {
     let Some(window) = panel(app) else { return };
     if !window.is_visible().unwrap_or(false) {
-        let _ = window.show();
+        show_and_rehide(&window);
     }
     let _ = window.unminimize();
     let _ = window.set_focus();
@@ -80,7 +104,7 @@ pub fn with_panel_hidden<T>(app: &AppHandle, run: impl FnOnce() -> T) -> T {
     let out = run();
 
     if was_visible {
-        let _ = window.show();
+        show_and_rehide(&window);
         let _ = window.set_focus();
     }
 

@@ -74,6 +74,43 @@ pub fn hide_window(handle: isize) -> Result<(), String> {
     Ok(())
 }
 
+/// Put the panel back in the taskbar and Alt-Tab.
+///
+/// The counterpart to [`hide_window`], and the reason that function is a
+/// toggle rather than a one-way door: `WS_EX_TOOLWINDOW` is a bit, and nothing
+/// removes it on its own. Without this, turning the setting off wrote
+/// `hide_window: false` to disk and left the style set until the next launch —
+/// the setting said one thing and the window did another.
+pub fn show_window_in_taskbar(handle: isize) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    };
+
+    if handle == 0 {
+        return Err("the panel has no window handle yet".to_string());
+    }
+
+    let hwnd = handle as *mut core::ffi::c_void;
+
+    unsafe {
+        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE as i32);
+        if current == 0 {
+            return Err(format!(
+                "cannot read the window style (error {})",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let wanted = current & !(WS_EX_TOOLWINDOW as isize);
+        if wanted != current {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE as i32, wanted);
+        }
+    }
+
+    HIDDEN.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
 /// Whether hiding has been applied since launch.
 pub fn is_hidden() -> bool {
     HIDDEN.load(Ordering::SeqCst)
@@ -109,5 +146,25 @@ mod tests {
     fn hide_requires_a_window() {
         let err = hide_window(0).unwrap_err();
         assert!(err.contains("window handle"), "{err}");
+    }
+
+    /// The toggle has to work in both directions.
+    ///
+    /// `hide_window` used to be called from a branch that returned early when
+    /// the setting was off, so `Alt+N` off meant "write the setting and change
+    /// nothing until relaunch". Both functions reject a null handle the same
+    /// way, which is what makes them interchangeable at the call site.
+    #[test]
+    fn showing_in_the_taskbar_requires_a_window_too() {
+        let err = show_window_in_taskbar(0).unwrap_err();
+        assert!(err.contains("window handle"), "{err}");
+    }
+
+    /// And calling the two in either order must not panic on the null handle
+    /// path, because both are reached from a `Result`-ignoring call site.
+    #[test]
+    fn both_directions_report_rather_than_panic() {
+        assert!(hide_window(0).is_err());
+        assert!(show_window_in_taskbar(0).is_err());
     }
 }
