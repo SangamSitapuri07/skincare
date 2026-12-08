@@ -163,7 +163,7 @@ npm run build   # tauri build — installer in src-tauri/target/release/bundle
 Frontend-only checks (no Rust, no API key, no browser):
 
 ```bash
-npm run check   # typecheck + build + 51 behaviour checks
+npm run check   # typecheck + build + 56 behaviour checks
 ```
 
 Rust unit tests cover the parts that are pure logic — downscaling, prompt
@@ -199,15 +199,16 @@ cd src-tauri && cargo test
 src-tauri/src/
   lib.rs        window setup, protection, hotkey table, tray, commands
   assist.rs     the pipeline: hide → capture → ask → show, plus stage events
-  capture.rs    xcap capture, downscale to 1568 px, JPEG encode, base64
-  providers.rs  OpenAI / Anthropic / Gemini requests and error shaping
-  settings.rs   settings on disk, key redaction, patch merge
+  capture.rs    xcap capture (WGC on Windows), downscale, JPEG encode, base64
+  envfile.rs    `.env` parsing, lookup order, which key belongs to which provider
+  providers.rs  Groq / Gemini / OpenAI / Anthropic requests and error shaping
+  settings.rs   settings.json, the .env layer over it, key redaction, patch merge
   panel.rs      panel protection, drag, resize, hide-for-capture, tray helpers
 src/
   main.ts       panels, views, answer rendering (text only), settings form
   tauri.ts      typed command wrappers; browser mode fails honestly
 tests/
-  ui.test.cjs   30 behaviour checks against the built bundle (jsdom)
+  ui.test.cjs   56 behaviour checks against the built bundle (jsdom)
 ```
 
 Details that were deliberate, not incidental:
@@ -232,6 +233,13 @@ Details that were deliberate, not incidental:
 6. **Protection is per window, and it is re-armed on focus.** Any dialog added
    later needs its own `set_content_protected(true)` or it will show up in
    recordings while the panel does not.
+7. **`.env` beats the settings dialog, and the UI says so instead of pretending
+   otherwise.** Shadowing a value silently would make the dialog look broken; the
+   form keeps showing what is stored, and a note names the fields in `.env` that
+   will win. Saving therefore cannot quietly bake an env value into
+   `settings.json`.
+8. **Only the template is bundled, never `.env`.** Shipping `contents/.env` as a
+   resource would embed the build machine's real key inside the installer.
 
 ---
 
