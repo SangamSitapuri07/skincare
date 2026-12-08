@@ -421,6 +421,40 @@ fn groq(
 ///
 /// The body is the OpenAI chat shape because that is what `/chat` proxies
 /// straight through to Groq — one less translation to get wrong.
+/// The model to send upstream, or `None` to let the server choose.
+///
+/// A blank model means "no opinion", not "the model called null". The field
+/// is omitted entirely in that case so the server's default applies.
+fn body_model(settings: &ProviderSettings) -> Option<String> {
+    let model = settings.model.trim();
+    if model.is_empty() {
+        None
+    } else {
+        Some(model.to_string())
+    }
+}
+
+/// Say what a non-JSON reply actually was, in one clause.
+///
+/// The status code already said 2xx, so "the server returned unreadable JSON"
+/// on its own points at the parser instead of at the request that produced a
+/// whole web page. This names the shape so the next report is diagnosable.
+fn unreadable_reply_hint(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return "the server returned an empty reply".to_string();
+    }
+    if trimmed.starts_with("<!DOCTYPE") || trimmed.starts_with("<html") {
+        return "the server returned a web page instead of an answer, so the request                 did not reach the chat route"
+            .to_string();
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return "the server returned JSON this build cannot read".to_string();
+    }
+    let preview: String = trimmed.chars().take(80).collect();
+    format!("the server returned something that is not JSON (starts with {preview:?})")
+}
+
 fn hosted(
     client: &reqwest::blocking::Client,
     settings: &ProviderSettings,
@@ -454,16 +488,18 @@ fn hosted(
     content.push(serde_json::json!({ "type": "text", "text": prompt }));
 
     // `max_tokens` is deliberately absent: the server caps it so a client
-    // cannot drain a shared quota in one request.
-    let body = serde_json::json!({
-        "model": if settings.model.trim().is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::Value::String(settings.model.trim().to_string())
-        },
+    // cannot drain a shared quota in one request. `model` is omitted for the
+    // same class of reason - the server picks one when the client has no
+    // opinion. Sending `null` was the bug: the server forwarded the field
+    // straight to Groq, Groq rejects a null model, and the 400 came back
+    // looking like a broken reply rather than a bad request.
+    let mut body = serde_json::json!({
         "temperature": 0.2,
         "messages": [{ "role": "user", "content": content }]
     });
+    if let Some(model) = body_model(settings) {
+        body["model"] = serde_json::Value::String(model);
+    }
 
     let response = client
         .post(&url)
@@ -505,8 +541,13 @@ fn hosted(
         return Err(http_error("Display Helper", code, &raw));
     }
 
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| format!("the server returned unreadable JSON: {e}"))?;
+    // A parse failure on a 2xx is the least useful error this file can give:
+    // the status says "fine", the parser says "line 1 column 1", and neither
+    // says what came back. The first bytes identify it - `<!DOCTYPE` is a web
+    // page (a route that did not match), `{` that failed is malformed, and an
+    // empty body is a server that returned nothing.
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("{} ({e})", unreadable_reply_hint(&raw)))?;
 
     if let Some(text) = parsed
         .get("choices")
@@ -1094,6 +1135,55 @@ mod tests {
             "the edge function only sees a route it can match in ?r=: {url}"
         );
         assert!(!url.ends_with("/chat"), "a path segment matches no route: {url}");
+    }
+
+    /// A blank model must be omitted, not sent as `null`.
+    ///
+    /// Groq rejects a null model with a 400, and the server passes the field
+    /// through untouched, so every request from an install with no model set
+    /// failed. Omitting the key lets the server's default apply.
+    #[test]
+    fn a_blank_model_is_left_out_of_the_body() {
+        let s = ProviderSettings {
+            model: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(body_model(&s), None);
+
+        let s = ProviderSettings {
+            model: "   ".into(),
+            ..Default::default()
+        };
+        assert_eq!(body_model(&s), None, "whitespace is not a model name");
+    }
+
+    #[test]
+    fn a_real_model_is_passed_through_trimmed() {
+        let s = ProviderSettings {
+            model: "  llama-3.3-70b-versatile ".into(),
+            ..Default::default()
+        };
+        assert_eq!(body_model(&s), Some("llama-3.3-70b-versatile".to_string()));
+    }
+
+    /// The unreadable-reply message has to name what actually came back.
+    #[test]
+    fn an_html_reply_is_diagnosed_as_a_missing_route() {
+        let hint = unreadable_reply_hint("<!DOCTYPE html><html><body>admin</body></html>");
+        assert!(hint.contains("web page"), "{hint}");
+        assert!(hint.contains("did not reach the chat route"), "{hint}");
+        assert!(!hint.contains("line 1 column 1"), "{hint}");
+    }
+
+    #[test]
+    fn an_empty_reply_is_diagnosed_as_empty() {
+        assert!(unreadable_reply_hint("   ").contains("empty"));
+    }
+
+    #[test]
+    fn a_non_json_reply_shows_a_preview() {
+        let hint = unreadable_reply_hint("Bad Gateway");
+        assert!(hint.contains("Bad Gateway"), "{hint}");
     }
 
     /// And the label the failure text is wrapped in is the app's own name.
