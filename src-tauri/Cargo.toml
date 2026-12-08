@@ -43,12 +43,13 @@ rfd = "0.15"
 # clash with the ones Tauri already links.
 enigo = { version = "0.2", default-features = false, features = ["xdo"] }
 
-# Windows-only: the keyboard hook and the process-list hiding.
+# Windows-only: the keyboard hook and the window hiding.
 #
 # `WH_KEYBOARD_LL` is what makes "press any key to type" possible at all — no
 # other mechanism can see a keystroke that was aimed at another window without
-# taking focus. It is also the exact thing keyloggers use, which is why it is a
-# setting the user turns on rather than something always running.
+# taking focus. It is the same API keyloggers use, which is why `src/hook.rs`
+# installs it only between an `Alt+K` and the next keypress, records nothing,
+# swallows nothing, and unhooks on a deadline.
 #
 # The same crate gives `SetThreadExecutionState` and the Win32 types the
 # process-hiding code needs, without a bindgen build step.

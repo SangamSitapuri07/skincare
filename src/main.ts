@@ -85,7 +85,7 @@ const SHORTCUTS: Array<{ keys: string; what: string }> = [
   { keys: 'Ctrl + Shift + M', what: 'Stage another screenshot (up to 3)' },
   { keys: 'Ctrl + Shift + Y', what: 'Auto-typer: press once to arm, again to type' },
   { keys: 'Alt + C', what: 'Pause / resume typing mid-answer' },
-  { keys: 'Alt + K', what: 'Arm typing (same as Ctrl+Shift+Y)' },
+  { keys: 'Alt + K', what: 'Arm typing — the next key you press types it' },
   { keys: 'Alt + N', what: 'Hide the panel from taskbar and Alt-Tab' },
   { keys: 'Ctrl + Shift + X', what: 'Stop typing / leave auto-typer' },
   { keys: 'Ctrl + Shift + T', what: 'Start / pause typing' },
@@ -441,7 +441,7 @@ async function toggleTyper(): Promise<void> {
     // `arm_typer` is a toggle in Rust as well, so mirror whichever way it went.
     setArmed(!wasArmed, chars)
     if (!wasArmed) {
-      toast('Armed — focus the window, then press Ctrl+Shift+Y')
+      toast('Armed — press any key to type')
     } else {
       toast('Typing…')
     }

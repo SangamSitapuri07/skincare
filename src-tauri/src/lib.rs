@@ -39,9 +39,10 @@ mod gate;
 // commands that use it keep a non-Windows answer so the UI never has to know
 // which platform it is on.
 //
-// `hook` is gone: the low-level keyboard hook that turned any key into "start
-// typing" was removed. Typing is armed and fired by the same hotkey, which
-// needs no global hook at all.
+// The low-level keyboard hook behind "press any key to type". Windows only:
+// no other platform has an equivalent that can see a keystroke aimed at
+// another window, and the non-Windows stub says so rather than pretending.
+mod hook;
 #[cfg(windows)]
 mod hide;
 mod panel;
@@ -316,12 +317,13 @@ fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str
     add("CommandOrControl+Shift+R", "reset-typing");
     // Pause / resume a run in progress without losing the rest of the answer.
     add("Alt+C", "pause-type");
-    // Stealth toggles. Both are settings, so a keypress flips the stored value
-    // and the next run uses it; nothing changes mid-typing.
-    add("Alt+K", "toggle-any-key");
+    // Press any key to type. A setting-free action: every press arms a
+    // one-shot listener, and the wait ends when a key arrives.
+    add("Alt+K", "arm-any-key");
     add("Alt+N", "toggle-hide-window");
 
-    // Auto-typer: waits for one keypress, then types the last answer.
+    // The two-press path: arm on the first press, type on the second. No hook,
+    // which is why it is the one that works on every platform.
     add("CommandOrControl+Shift+Y", "type");
 
     // Appearance and help.
@@ -411,21 +413,19 @@ fn dispatch(app: &AppHandle, action: &str) {
         "protect" => toggle_protection(app),
         "summon" => panel::summon(app),
         "cancel-type" => {
+            // Both halves: the armed answer, and any listener still waiting for
+            // the keypress that would have started typing it.
+            hook::stop();
             if let Some(typer) = app.try_state::<typer::Typer>() {
                 typer.cancel();
                 assist::notify(app, "Typing cancelled.", false);
             }
         }
-        "toggle-any-key" => {
-            // Alt+K arms typing exactly like Ctrl+Shift+Y does.
-            //
-            // It used to flip a hidden `any_key_trigger` setting and print
-            // "arm typing, then press any key", so the shortcut looked broken
-            // until you knew a second hotkey was required. There is no hidden
-            // state any more: this is the same arm the type hotkey does, and
-            // the same hotkey types.
-            arm_typer(app);
-        }
+        // Alt+K is the press-any-key path: arm, then the user's next keystroke
+        // in any window types. Ctrl+Shift+Y is the deliberate two-press path
+        // and is deliberately a different function - they used to share one,
+        // which made Alt+K need a second Alt+K.
+        "arm-any-key" => arm_any_key(app),
         "toggle-hide-window" => {
             let (mut stored, _) = assist::load_settings(app);
             stored.hide_window = !stored.hide_window;
@@ -478,6 +478,10 @@ fn dispatch(app: &AppHandle, action: &str) {
 fn toggle_panel(app: &AppHandle) {
     let Some(window) = panel::panel(app) else { return };
     if window.is_visible().unwrap_or(false) {
+        // Disarm everything on dismissal. An arm that outlived the panel would
+        // be invisible until some later keypress typed a stale answer into
+        // whatever had focus, which is the failure this coupling prevents.
+        hook::stop();
         if let Some(typer) = app.try_state::<typer::Typer>() {
             if typer.cancel() {
                 assist::notify(app, "Dismissed; typing disarmed.", false);
@@ -573,44 +577,63 @@ fn stealth_status(app: AppHandle) -> StealthStatus {
     let (stored, _) = assist::load_settings(app);
     StealthStatus {
         window_hidden: cfg!(windows) && stored.hide_window && hide_is_hidden(),
-        // Always false now. The global keyboard hook is gone, so nothing is
-        // "armed to catch any key"; the field stays so the existing frontend
-        // contract does not need a coordinated release.
-        any_key_armed: false,
+        // True only while Alt+K is waiting for its keypress. This is a live
+        // reading, not a setting: the hook exists for those eight seconds and
+        // not otherwise.
+        any_key_armed: hook::is_active(),
         note: stealth_note(),
     }
 }
 
-/// Arm typing, or type if it is already armed.
+/// Fire the armed answer on a background thread.
 ///
-/// The same hotkey is both halves: one press arms, the next types. That needs
-/// only `RegisterHotKey` — no global hook, so no keystroke is ever observed
-/// outside this app. `Alt+K` and `Ctrl+Shift+Y` both land here.
-fn arm_typer(app: &AppHandle) {
+/// Shared by both typing paths so there is one place that reports what
+/// happened. The 350 ms pause lets the user's focus change land before the
+/// first synthesized keystroke arrives.
+fn type_last_answer(app: &AppHandle) {
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let typer = match app_handle.try_state::<typer::Typer>() {
+            Some(t) => t,
+            None => return,
+        };
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        match typer.trigger() {
+            Ok(Some(text)) => {
+                let chars = text.chars().count();
+                assist::notify(&app_handle, &format!("Typed {chars} characters."), false);
+            }
+            Ok(None) => {}
+            Err(err) => assist::notify(&app_handle, &err, true),
+        }
+    });
+}
+
+/// `Alt+K`: arm, then type on the next keypress anywhere.
+///
+/// The key that starts typing is not a hotkey. It is the user's own keystroke
+/// in their own target window, observed once by `hook` and never stored. That
+/// is the difference from `Ctrl+Shift+Y` below, which needs a second deliberate
+/// hotkey press because a registered shortcut cannot see anything else.
+fn arm_any_key(app: &AppHandle) {
     let Some(typer) = app.try_state::<typer::Typer>() else {
         return;
     };
 
-    // Second press while armed: go.
-    if typer.is_armed() {
-        let app_handle = app.clone();
-        std::thread::spawn(move || {
-            let typer = match app_handle.try_state::<typer::Typer>() {
-                Some(t) => t,
-                None => return,
-            };
-            // A moment for the user's focus change to land before the first
-            // keystroke is synthesised.
-            std::thread::sleep(std::time::Duration::from_millis(350));
-            match typer.trigger() {
-                Ok(Some(text)) => {
-                    let chars = text.chars().count();
-                    assist::notify(&app_handle, &format!("Typed {chars} characters."), false);
-                }
-                Ok(None) => {}
-                Err(err) => assist::notify(&app_handle, &err, true),
-            }
-        });
+    if !hook::available() {
+        assist::notify(
+            app,
+            "Pressing any key to type needs Windows. Use Ctrl+Shift+Y here.",
+            true,
+        );
+        return;
+    }
+
+    // Pressing the key again while armed disarms, so the shortcut is never a
+    // one-way door the user has to wait eight seconds to escape.
+    if hook::is_active() {
+        hook::stop();
+        assist::notify(app, "Cancelled.", false);
         return;
     }
 
@@ -622,11 +645,66 @@ fn arm_typer(app: &AppHandle) {
         return;
     }
 
-    // Arming is always manual, and the second press of the same hotkey types.
-    // The former global `WH_KEYBOARD_LL` hook fired on any keystroke, which is
-    // the pattern keylogger and anti-cheat scanners look for, and it made an
-    // ordinary "arm and type" flow behave differently from one keypress to the
-    // next.
+    let chars = match typer.arm(state.get()) {
+        Ok(chars) => chars,
+        Err(err) => {
+            assist::notify(app, &err, true);
+            return;
+        }
+    };
+
+    assist::notify(
+        app,
+        &format!("Armed: {chars} characters. Press any key to type. Ctrl+Shift+X cancels."),
+        false,
+    );
+
+    // The wait blocks on a message loop, so it cannot run on the event loop
+    // thread that delivers the hotkey.
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        match hook::wait_for_keypress() {
+            hook::ArmOutcome::Triggered => type_last_answer(&app_handle),
+            hook::ArmOutcome::Abandoned(message) => {
+                // Disarm: an armed typer with no listener would type on the
+                // next Ctrl+Shift+Y, which is a different shortcut's job.
+                if let Some(typer) = app_handle.try_state::<typer::Typer>() {
+                    typer.cancel();
+                }
+                // "Cancelled." after Ctrl+Shift+X would repeat what that key
+                // already said, so only report the cases the user did not just
+                // trigger themselves.
+                if message != "Cancelled." {
+                    assist::notify(&app_handle, &message, true);
+                }
+            }
+        }
+    });
+}
+
+/// `Ctrl+Shift+Y`: arm on the first press, type on the second.
+///
+/// Kept because it is the path that works on every platform and because the
+/// hotkey itself is the trigger — no hook, nothing observed outside this app.
+fn arm_typer(app: &AppHandle) {
+    let Some(typer) = app.try_state::<typer::Typer>() else {
+        return;
+    };
+
+    // Second press while armed: go.
+    if typer.is_armed() {
+        type_last_answer(app);
+        return;
+    }
+
+    let Some(state) = app.try_state::<assist::LastAnswer>() else {
+        return;
+    };
+    if state.get().trim().is_empty() {
+        assist::notify(app, "No answer to type yet.", true);
+        return;
+    }
+
     match typer.arm(state.get()) {
         Ok(chars) => {
             assist::notify(

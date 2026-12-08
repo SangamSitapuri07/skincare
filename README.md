@@ -289,51 +289,73 @@ of your next request.
 
 ### Auto-typing the answer
 
-`Ctrl+Shift+Y` arms the typer: **nothing is typed yet**. Focus the window you
-want the text in, then press `Ctrl+Shift+Y` again and it types. `Ctrl+Shift+X`
-or the tray menu cancels, including mid-run. The panel draws a border while
-armed so the state is obvious.
+There are two typing paths and they are deliberately different.
 
-Two presses of `Ctrl+Shift+Y` is the only path. Catching an arbitrary keypress
-system-wide would need a `WH_KEYBOARD_LL` hook — the same mechanism keyloggers
-use, and the first thing a behavioural scanner flags. The hotkey is registered
-with `RegisterHotKey`, which hooks nothing, and it still gives the guarantee that
-matters: nothing is typed until you deliberately ask for it.
+#### `Alt+K` — press any key to type
 
-`Alt+K` does exactly the same thing as `Ctrl+Shift+Y`. Earlier builds had an
-"any key" mode behind `Alt+K` that installed a keyboard hook while armed; it was
-removed. It needed a hidden `any_key_trigger` setting, it behaved differently
-from one keypress to the next, and it was the one part of the app that observed
-keystrokes aimed at other windows. There is now a single typing path and no
-global hook anywhere in the build.
+Press `Alt+K`, then press **any key** and the answer types itself.
 
-Three limits worth knowing:
+This is the fast path. You press `Alt+K`, click into the chat box, and press a
+letter — that letter lands in the box as normal, and typing starts behind it.
+You never have to remember a second shortcut, and you do not have to press the
+same combination twice.
+
+It works because of a `WH_KEYBOARD_LL` hook, which is the same API keyloggers
+use — so it is worth being precise about what is and is not happening:
+
+| | |
+| --- | --- |
+| **When it exists** | Only between `Alt+K` and the next keypress. Between runs there is no hook installed at all. |
+| **What it reads** | Whether the event is a key-down, whether it was synthesised, and the virtual-key code. Enough to answer one yes/no question. |
+| **What it stores** | Nothing. No key is buffered, logged, or sent anywhere. |
+| **Does it swallow the key** | No. Every event is passed on, so your keystroke reaches your window. |
+| **Modifier keys** | `Ctrl`, `Shift`, `Alt`, `Win` alone do **not** trigger — they are usually the start of a shortcut aimed at the target window. |
+| **Re-arming** | Pressing `Alt+K` again while armed cancels. |
+| **Deadline** | It gives up after 8 seconds and says so. An arm cannot outlive your intent. |
+| **Its own output** | Synthetic keystrokes are tagged by Windows and never re-trigger it. |
+
+`Ctrl+Shift+X`, the tray's **Cancel typing**, or dismissing the panel with
+`Alt+/` all cancel an armed wait immediately.
+
+#### `Ctrl+Shift+Y` — two presses
+
+Focus the target window, press `Ctrl+Shift+Y`. Nothing is typed yet. Press it
+again and it types. This path uses `RegisterHotKey` and no hook of any kind, so
+it is the one that works on every platform and the one to use if you would
+rather not have a keyboard hook installed even briefly.
+
+The panel draws a border while either path is armed, so the state is visible
+whether or not you remember pressing anything.
+
+#### Limits of both
 
 | Limit | Why |
 | --- | --- |
-| It types, it does not paste | Synthetic keystrokes go to whatever window has focus. Anything that filters injected input will ignore it; there is no API that pastes into arbitrary apps. |
-| Newlines are sent as real `Return` presses | enigo's `text()` stops at the first `\n` and drops the rest, so the answer is sent line by line. The final line has no trailing `Return`, so the app never submits on your behalf. |
+| It types, it does not paste | Synthetic keystrokes go to whatever window has focus. There is no API that pastes into an arbitrary application, and no keyboard hook can add one. |
+| Newlines are sent as real `Return` presses | enigo's `text()` stops at the first `\n` and drops the rest, so the answer goes line by line. The final line has no trailing `Return`, so the app never submits on your behalf. |
 | Control characters are stripped | A stray `ESC` from a model answer must not reach a terminal. `\n` and `\t` are the only control characters kept. |
+| 20,000 character ceiling | Long enough for any real answer, small enough that a misfire into the wrong window cannot paste a novel into a chat box. |
 
-The ceiling is 20,000 characters — long enough for any real answer, small enough
-that a misfire into the wrong window cannot paste a novel into a chat box.
+`Alt+K` needs Windows. There is no equivalent elsewhere that can see a keystroke
+aimed at another window, and the app says so instead of showing a setting that
+does nothing — `Ctrl+Shift+Y` is the path on Linux and macOS.
 
 ### Leaving auto-typer mode
 
-Auto-typing is a mode, and it is linked to the panel rather than floating free:
+Typing is linked to the panel rather than floating free:
 
 | Action | Effect |
 | --- | --- |
-| `Ctrl/Cmd + Shift + X` | Cancel, armed or mid-run |
+| `Ctrl/Cmd + Shift + X` | Cancel — armed, waiting, or mid-run |
 | **Stop** button | Same thing, visible only while armed |
 | **Tray → Cancel typing** | Works while the panel is hidden |
 | `Alt + /` (dismiss the panel) | Disarms the typer and says so |
+| `Alt + K` while armed | Cancels the wait |
 
-That last row is the important one. The panel is the only place that shows
-"armed", so leaving it armed while the panel is hidden would create an invisible
-state where some later keypress types a stale answer into whatever happens to
-have focus. Dismissing therefore cancels — the coupling is deliberately in the
-safe direction, not the convenient one.
+That last group is the important part. An arm is a short-lived, visible state:
+the panel shows it, `Alt+K` toggles it off, and it expires on its own. An
+invisible "armed" state that survives until some later keypress would type a
+stale answer into whatever happened to have focus, so every exit cancels.
 
 What it will never type is anything except the model's answer. The text comes
 from `LastAnswer`, which is written in exactly two places (the single-shot and
@@ -346,8 +368,9 @@ cannot reach the typer.
 focused app **also** receives `Alt+/` — usually harmless, but if an app you use
 has an `Alt+/` binding, you will trigger both. `Ctrl+Shift` combinations have the
 same property. This is a Windows constraint on registered hotkeys, not something
-this app can suppress without installing a low-level keyboard hook — which is
-exactly the mechanism anti-cheat flags, so it is not an option here.
+this app can suppress. `Alt+K` does install a low-level keyboard hook, but only
+for the eight seconds between the press and your next keystroke, and it is a
+listener that passes everything through rather than a filter.
 
 ### The panel
 
