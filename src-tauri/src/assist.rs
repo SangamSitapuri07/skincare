@@ -9,6 +9,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::capture;
+use crate::envfile;
 use crate::panel;
 use crate::providers;
 use crate::settings::{self, StoredSettings};
@@ -67,13 +68,42 @@ fn emit_error(app: &AppHandle, message: String) {
     emit(app, event);
 }
 
-/// Load settings from the app config directory.
-pub fn load_settings(app: &AppHandle) -> (StoredSettings, Option<String>) {
-    let dir = app
-        .path()
+fn config_dir(app: &AppHandle) -> std::path::PathBuf {
+    app.path()
         .app_config_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    settings::load(dir)
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+/// `.env` layered over `settings.json`, exactly as requests resolve it.
+fn resolved(app: &AppHandle) -> settings::Resolved {
+    let dir = config_dir(app);
+    let (stored, warning) = settings::load(dir.clone());
+    resolved_from(dir, stored, warning)
+}
+
+fn resolved_from(
+    dir: std::path::PathBuf,
+    stored: StoredSettings,
+    warning: Option<String>,
+) -> settings::Resolved {
+    let (env, env_files) = envfile::load(Some(dir.clone()));
+    let env_paths = envfile::search_paths(Some(dir.clone()));
+    for warning in envfile::loose_permissions(&env_files) {
+        eprintln!("ghost-panel: {warning}");
+    }
+    settings::Resolved {
+        stored,
+        env,
+        env_files,
+        env_paths,
+        settings_path: settings::settings_path(dir),
+        warning,
+    }
+}
+
+/// Load settings from the app config directory (without the env layer).
+pub fn load_settings(app: &AppHandle) -> (StoredSettings, Option<String>) {
+    settings::load(config_dir(app))
 }
 
 fn save_settings(app: &AppHandle, settings: &StoredSettings) -> Result<String, String> {
@@ -97,7 +127,9 @@ pub fn run(app: AppHandle, question: String) {
     emit(&app, AssistEvent::stage("capturing"));
 
     std::thread::spawn(move || {
-        let (stored, warning) = load_settings(&app);
+        let resolved = resolved(&app);
+        let stored = resolved.stored.clone();
+        let warning = resolved.warning.clone();
         if let Some(warning) = warning {
             // Not fatal: defaults are usable, but the user should know.
             eprintln!("ghost-panel: {warning}");
@@ -134,9 +166,10 @@ pub fn run(app: AppHandle, question: String) {
         emit(&app, capturing);
 
         // `ask` is blocking and runs its own HTTP runtime internally, which is
-        // why this whole pipeline lives on a worker thread.
+        // why this whole pipeline lives on a worker thread. `with_env` applies
+        // the .env key/model override.
         let result = providers::ask(
-            &stored.as_provider(),
+            &resolved.provider_settings(),
             &shot,
             &question,
             &providers::Mode::Quick,
@@ -180,20 +213,24 @@ pub(crate) fn update_settings(
 
     let (current, _) = settings::load(dir.clone());
     let updated = settings::apply(current, patch);
-    let path = save_settings(&app, &updated)?;
-    Ok(updated.public(std::path::Path::new(&path)))
+    save_settings(&app, &updated)?;
+
+    Ok(resolved_from(dir, updated, None).public())
 }
 
-/// The current settings, key-free.
+/// The current settings, key-free, including where the key came from.
 #[tauri::command]
 pub fn get_settings(app: AppHandle) -> settings::PublicSettings {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let path = settings::settings_path(dir.clone());
-    let (stored, _) = settings::load(dir);
-    stored.public(&path)
+    let resolved = resolved(&app);
+    resolved.public()
+}
+
+/// Re-read `.env` without restarting, so editing the file is enough to pick up
+/// a new key. Returns the same view as `get_settings`.
+#[tauri::command]
+pub fn reload_env(app: AppHandle) -> settings::PublicSettings {
+    let resolved = resolved(&app);
+    resolved.public()
 }
 
 /// Ask about the screen right now, with an optional typed question.
@@ -234,8 +271,8 @@ pub fn ask_about_file(app: AppHandle) {
                 .unwrap_or_else(|| "image".into()),
         };
 
-        let (stored, _) = load_settings(&app);
-        match providers::ask(&stored.as_provider(), &shot, "", &providers::Mode::Quick) {
+        let resolved = resolved(&app);
+        match providers::ask(&resolved.provider_settings(), &shot, "", &providers::Mode::Quick) {
             Ok(answer) => {
                 let mut event = AssistEvent::stage("done");
                 event.text = answer.text;

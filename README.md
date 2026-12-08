@@ -26,23 +26,69 @@ Ctrl/Cmd+Shift+A  ─►  panel appears, question box focused, type then Enter
 
 | | |
 | --- | --- |
-| **Silent capture** | A global hotkey grabs the display in Rust. No shutter sound, no preview window, no notification. |
+| **Silent capture** | A global hotkey grabs the display in Rust. No shutter sound, no preview window, no notification, and no GDI `BitBlt` for anti-cheat to hook. |
 | **Panel invisible to recorders** | On Windows 10 2004+ the panel is marked `WDA_EXCLUDEFROMCAPTURE`, so OBS, Zoom, Teams, Meet, PrintScreen and the Snipping Tool show the desktop behind it — not it, and not a black box. |
-| **Your provider, your key** | OpenAI, Anthropic or Google Gemini. The key lives on your machine and is never handed to the webview. |
+| **Groq by default** | `GROQ_API_KEY` in a `.env` file is all it needs. Gemini, OpenAI and Anthropic are one line away. The key never reaches the webview. |
 | **Answer in place** | Streaming stage updates ("capturing", "thinking"), the answer, the model and latency, a Copy button, and exactly how many KB were uploaded. |
 | **Escape hatch** | `Ctrl/Cmd+Shift+G` hides the panel instantly, `Ctrl/Cmd+Shift+Space` summons it, the tray icon always brings it back. |
 
 ### Provider support
 
-| Provider | Endpoint | Default model |
-| --- | --- | --- |
-| OpenAI | `POST /v1/responses` with `input_image` | `gpt-4.1-mini` |
-| Anthropic | `POST /v1/messages` with a base64 image block | `claude-sonnet-5-5` |
-| Google Gemini | `POST /v1beta/models/{model}:generateContent` with `inline_data` | `gemini-3.5-flash-lite` |
+| Provider | `.env` variable | Endpoint | Default model |
+| --- | --- | --- | --- |
+| **Groq** (default) | `GROQ_API_KEY` | `POST /openai/v1/chat/completions` with `image_url` | `qwen/qwen3.8-27b` |
+| Google Gemini | `GEMINI_API_KEY` | `POST /v1beta/models/{model}:generateContent` with `inline_data` | `gemini-3.5-flash-lite` |
+| OpenAI | `OPENAI_API_KEY` | `POST /v1/responses` with `input_image` | `gpt-4.1-mini` |
+| Anthropic | `ANTHROPIC_API_KEY` | `POST /v1/messages` with a base64 image block | `claude-sonnet-5-5` |
 
-Model defaults are just defaults: override the model in settings, and set a base
-URL if you go through a gateway or proxy. Model names change often, so a wrong
-one produces "pick another model in settings" rather than a silent failure.
+Model defaults are just defaults: override the model in settings or with
+`GHOST_MODEL`, and set `GHOST_BASE_URL` if you go through a gateway or proxy.
+Model names change often, so a wrong one produces "pick another model in
+settings" rather than a silent failure.
+
+A note on Groq specifically, since it is the default: Groq retired its Llama 4
+vision models (`llama-4-scout` on 2026-07-17, `llama-4-maverick` on 2026-03-09),
+and the models nominated as their replacements (`openai/gpt-oss-120b`,
+`gpt-oss-20b`) read text only — a screenshot sent to them fails. `qwen/qwen3.8-27b`
+is image-capable, so that is the default. It accepts up to 3 images at 2048
+tokens each, well inside what this app sends (one downscaled JPEG).
+
+---
+
+## API keys: put them in `.env`
+
+The recommended setup is a `.env` file, not the settings dialog. Copy the
+template, paste your key, done:
+
+```bash
+cp .env.example .env
+# then edit .env:
+#   GROQ_API_KEY=gsk_your_key_here
+```
+
+`GHOST_PROVIDER` picks the provider (`groq` by default); switching to Gemini is
+`GHOST_PROVIDER=gemini` plus a `GEMINI_API_KEY`. Nothing else changes.
+
+Where the app looks, first hit wins:
+
+| Path | When |
+| --- | --- |
+| `<install dir>/contents/.env` | Bundled layout (what the installer produces) |
+| `<dir of the executable>/.env` | Portable / unpacked builds |
+| `./.env` | `npm run dev` from the repo root |
+| `<app config dir>/.env` | Always works, regardless of working directory |
+
+On Windows the config dir is `%APPDATA%\app.ghostpanel.desktop`; on Linux
+`~/.config/app.ghostpanel.desktop`; on macOS
+`~/Library/Application Support/app.ghostpanel.desktop`. Settings → **Reload .env**
+re-reads the file without a restart, and the panel names the exact file the key
+came from, so you never have to guess which copy is live.
+
+`.env` is git-ignored; `.env.example` is the tracked template and holds
+placeholders only. The key value never crosses into the webview — the panel sees
+`gsk…abcd` plus a path, nothing more. Keys typed into the settings dialog are
+stored in `settings.json` and are used only when `.env` has no key for the active
+provider.
 
 ---
 
@@ -58,6 +104,41 @@ one produces "pick another model in settings" rather than a silent failure.
 
 **The hotkey capture is silent everywhere**, because it opens no UI at all — the
 invisibility question only applies to the answer panel sitting on screen.
+
+### Can a website or an anti-cheat tell that it was screenshotted?
+
+Two different questions hide behind that one, and they have different answers.
+
+**Can it be detected the way Windows screenshots are normally detected?** No.
+That is a concrete change in this version. Until 0.2 the Windows capture used
+GDI `GetWindowDC` + `BitBlt`, and `BitBlt` is exactly the function anti-cheat and
+proctoring software hooks — Vanguard, FairFight, PunkBuster and Ricochet are
+documented as hooking `gdi32!BitBlt` both to notice screenshots and to strip
+overlays out of them. A browser page cannot hook anything at that level, but it
+can infer a capture from the side effects.
+
+Version 0.3 captures on Windows through **Windows.Graphics.Capture**
+(`GraphicsCaptureItemInterop::CreateForMonitor`). That path has no per-process
+`BitBlt` call to hook: the frame is handed to the app by the DWM compositor
+through a D3D device, and the hook that would catch a GDI grab is never reached.
+There is no API that reports "a capture session is reading your monitor" that a
+page or a game can subscribe to.
+
+**Is it undetectable?** No, and claiming otherwise would be dishonest. Limits
+that exist outside this app's control:
+
+| What | Why the app cannot do anything about it |
+| --- | --- |
+| **Windows 11 22H2+ capture indicator** | Windows can show a border around the captured area or a "you are being recorded" indicator. It is an opt-out only for accessibility tools signing a UIAccess declaration — not for a normal app. |
+| **Secure desktop / DRM** | UAC prompts, the lock screen, Netflix-in-a-protected-surface are simply not captured; you get a failure, not a bypass. |
+| **Kernel-level anti-cheat** | A driver can screenshot the whole desktop including this process, and can see that a process is holding a capture session. Nothing running in user mode hides from that. |
+| **Registered hotkeys** | `Ctrl+Shift+S` is registered with the OS, so another program that enumerates registered hotkeys can see it exists. The keystroke itself is not injected or hooked. |
+| **Anything looking at focus** | Taking a screenshot does not steal focus, but the panel appearing does. Turn on capture-target "front window" if you want the app itself never to be the subject. |
+| **Proctoring browsers** | They watch keyboard shortcuts and `document.visibilitychange`. This app never presses PrintScreen and never touches the page, so those heuristics see nothing — but a proctored exam still forbids this, and that is a rules question, not a technical one. |
+
+The short version: **silent, and no longer using the API that anti-cheat looks
+for — but "silent" is not "invisible to a kernel driver", and this app does not
+ship a driver.**
 
 The macOS permission note matters: capturing the screen there requires Screen
 Recording permission for Ghost Panel (System Settings → Privacy & Security →
@@ -82,7 +163,7 @@ npm run build   # tauri build — installer in src-tauri/target/release/bundle
 Frontend-only checks (no Rust, no API key, no browser):
 
 ```bash
-npm run check   # typecheck + build + 30 behaviour checks
+npm run check   # typecheck + build + 51 behaviour checks
 ```
 
 Rust unit tests cover the parts that are pure logic — downscaling, prompt
@@ -94,8 +175,8 @@ cd src-tauri && cargo test
 
 ### First run
 
-1. Open **Settings** (top right) and paste an API key for OpenAI, Anthropic or
-   Gemini.
+1. Put `GROQ_API_KEY=...` in `.env` (see [API keys](#api-keys-put-them-in-env)),
+   or open **Settings** (top right) and paste a key instead.
 2. Press `Ctrl/Cmd+Shift+S` on any screen. Type a question first if you want
    one; press Enter instead of the hotkey to send it.
 3. Read the answer in the panel, or hit **Copy**.
@@ -167,6 +248,12 @@ Because the screenshot is of your whole screen, anything visible on it — chat
 notifications, email, another person's window — goes to the provider too. That is
 inherent to "capture my screen and answer"; if it matters, use **Attach image**,
 or move the panel to the display you mean to share.
+
+The key is read from `.env` and lives in process memory only for as long as a
+request is in flight. It is never written to a log, never rendered in the panel
+(the UI gets `gsk…abcd` and a file path, nothing more) and never committed —
+`.env` is git-ignored. If your `.env` is readable by other users on the machine,
+the app says so on stderr with the exact `chmod` to run.
 
 Some recorders (notably NVIDIA Instant Replay / ShadowPlay) react to protected
 windows by stopping the recording and showing a notification. On Windows this app

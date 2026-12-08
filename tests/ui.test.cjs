@@ -30,13 +30,24 @@ const check = (name, cond, detail) => {
 const html = fs.readFileSync(path.join(ROOT, 'dist/index.html'), 'utf8')
 const inline = html.replace(/<script[^>]*src="[^"]*"[^>]*><\/script>/, '')
 
+const PROVIDERS = [
+  { id: 'groq', label: 'Groq', defaultModel: 'qwen/qwen3.8-27b', envKey: 'GROQ_API_KEY', envHasKey: false },
+  { id: 'gemini', label: 'Google Gemini', defaultModel: 'gemini-3.5-flash-lite', envKey: 'GEMINI_API_KEY', envHasKey: false },
+  { id: 'openai', label: 'OpenAI', defaultModel: 'gpt-4.1-mini', envKey: 'OPENAI_API_KEY', envHasKey: false },
+  { id: 'anthropic', label: 'Anthropic', defaultModel: 'claude-sonnet-5-5', envKey: 'ANTHROPIC_API_KEY', envHasKey: false }
+]
+
 const settingsFixture = (overrides = {}) => ({
   provider: 'openai',
   providerLabel: 'OpenAI',
   model: 'gpt-4.1-mini',
   baseUrl: '',
   systemPrompt: '',
-  key: { configured: true, hint: 'abcd' },
+  key: { configured: true, hint: 'abcd', source: 'settings', envVariable: '', envFile: '' },
+  providers: PROVIDERS,
+  envOverrides: [],
+  envValues: { model: '', baseUrl: '', prompt: '' },
+  envSearchPaths: ['/home/u/.config/app.ghostpanel.desktop/.env', '/app/contents/.env'],
   defaultModel: 'gpt-4.1-mini',
   settingsPath: '/home/u/.config/app.ghostpanel.desktop/settings.json',
   ...overrides
@@ -326,6 +337,177 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       !window.document.getElementById('view-answer').classList.contains('hidden'))
     check('ask hotkey: the question box has focus',
       window.document.activeElement?.id === 'question', window.document.activeElement?.id)
+  }
+
+
+  // ---------- 9. .env keys ----------
+  {
+    // A key that arrives from .env: the UI must show where it came from and
+    // must never render the key itself.
+    const { window, calls } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
+        if (cmd === 'get_settings')
+          return settingsFixture({
+            provider: 'groq',
+            providerLabel: 'Groq',
+            model: 'qwen/qwen3.8-27b',
+            defaultModel: 'qwen/qwen3.8-27b',
+            key: {
+              configured: true,
+              hint: 'gsk\u2026abcd',
+              source: 'env',
+              envVariable: 'GROQ_API_KEY',
+              envFile: '/home/u/.config/app.ghostpanel.desktop/.env'
+            },
+            providers: PROVIDERS.map((p) => (p.id === 'groq' ? { ...p, envHasKey: true } : p))
+          })
+        if (cmd === 'reload_env')
+          return settingsFixture({
+            provider: 'groq',
+            providerLabel: 'Groq',
+            key: {
+              configured: true, hint: 'gsk\u2026wxyz', source: 'env',
+              envVariable: 'GROQ_API_KEY', envFile: '/app/contents/.env'
+            },
+            providers: PROVIDERS.map((p) => (p.id === 'groq' ? { ...p, envHasKey: true } : p))
+          })
+        return null
+      }
+    })
+
+    window.document.getElementById('settings-button').click()
+    await new Promise((r) => setTimeout(r, 80))
+
+    const doc = window.document
+    check('env: provider list comes from the backend',
+      doc.getElementById('provider').options.length === 4,
+      `${doc.getElementById('provider').options.length} options`)
+    check('env: groq is first in the list',
+      doc.getElementById('provider').options[0].value === 'groq',
+      doc.getElementById('provider').options[0]?.value)
+    check('env: the .env-backed provider is marked',
+      /key in \.env/.test(doc.getElementById('provider').options[0].textContent),
+      doc.getElementById('provider').options[0].textContent)
+
+    const hint = doc.getElementById('key-hint').textContent
+    check('env: the key source is stated', /GROQ_API_KEY/.test(hint), hint)
+    check('env: the file it came from is stated', /\/home\/u\/.+\.env/.test(hint), hint)
+    check('env: the key value is never rendered', !/gsk_|gsk[A-Za-z0-9]{10}/.test(hint), hint)
+    check('env: a found key is not flagged as missing',
+      doc.getElementById('key-hint').dataset.warn === 'false')
+
+    const where = doc.getElementById('env-path').textContent
+    check('env: the primary .env path is shown', /\/home\/u\/.+\/\.env/.test(where), where)
+    check('env: alternate paths are listed', /contents\/\.env/.test(doc.getElementById('env-hint').textContent),
+      doc.getElementById('env-hint').textContent)
+
+    // Reload .env must re-invoke the backend and repaint, not just toast.
+    doc.getElementById('reload-env').click()
+    await new Promise((r) => setTimeout(r, 80))
+    check('env: reload asks the backend', calls.some((c) => c.cmd === 'reload_env'))
+    check('env: reload repaints the hint',
+      /contents\/\.env/.test(doc.getElementById('key-hint').textContent),
+      doc.getElementById('key-hint').textContent)
+    check('env: reload reports success', !doc.getElementById('toast').classList.contains('hidden'))
+  }
+
+  // ---------- 9b. values from .env are shown as overriding, not hidden ----------
+  {
+    const { window } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: false, error: null, support: 'ok' }
+        if (cmd === 'get_settings')
+          return settingsFixture({
+            provider: 'groq',
+            providerLabel: 'Groq',
+            model: '',
+            systemPrompt: '',
+            key: {
+              configured: true, hint: 'gsk\u2026abcd', source: 'env',
+              envVariable: 'GROQ_API_KEY', envFile: '/app/.env'
+            },
+            envOverrides: ['provider', 'model', 'systemPrompt', 'apiKey'],
+            envValues: {
+              model: 'qwen/qwen3.8-27b',
+              baseUrl: '',
+              prompt: 'answer in Hindi'
+            }
+          })
+        return null
+      }
+    })
+
+    window.document.getElementById('settings-button').click()
+    await new Promise((r) => setTimeout(r, 80))
+    const doc = window.document
+    check('override: the model field says .env wins',
+      /\.env/.test(doc.getElementById('model').placeholder) &&
+        /qwen\/qwen3\.8-27b/.test(doc.getElementById('model').placeholder),
+      doc.getElementById('model').placeholder)
+    check('override: the prompt field says .env wins',
+      /answer in Hindi/.test(doc.getElementById('system-prompt').placeholder),
+      doc.getElementById('system-prompt').placeholder)
+    check('override: the list of overridden fields is shown',
+      /model/.test(doc.getElementById('env-hint').textContent) &&
+        /apiKey/.test(doc.getElementById('env-hint').textContent),
+      doc.getElementById('env-hint').textContent)
+    check('override: the stored value is still what the form holds',
+      doc.getElementById('model').value === '',
+      doc.getElementById('model').value)
+  }
+
+  // ---------- 10. no key anywhere ----------
+  {
+    const { window } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: false, error: null, support: 'ok' }
+        if (cmd === 'get_settings')
+          return settingsFixture({
+            provider: 'groq',
+            providerLabel: 'Groq',
+            key: { configured: false, hint: '', source: 'missing', envVariable: '', envFile: '' },
+            providers: PROVIDERS
+          })
+        return null
+      }
+    })
+
+    window.document.getElementById('settings-button').click()
+    await new Promise((r) => setTimeout(r, 80))
+    const doc = window.document
+    const hint = doc.getElementById('key-hint').textContent
+    check('no key: says which variable to set', /GROQ_API_KEY=/.test(hint), hint)
+    check('no key: says which file to put it in', /\.env/.test(hint), hint)
+    check('no key: is flagged as a warning', doc.getElementById('key-hint').dataset.warn === 'true')
+  }
+
+  // ---------- 11. old settings payloads still render ----------
+  {
+    // A backend that predates the env feature returns no providers/envSearchPaths;
+    // the panel must degrade instead of throwing.
+    const { window } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: false, error: null, support: 'ok' }
+        if (cmd === 'get_settings')
+          return {
+            provider: 'openai', providerLabel: 'OpenAI', model: 'gpt-4.1-mini',
+            baseUrl: '', systemPrompt: '', key: { configured: true, hint: 'abcd' },
+            defaultModel: 'gpt-4.1-mini', settingsPath: '/tmp/settings.json'
+          }
+        return null
+      }
+    })
+
+    window.document.getElementById('settings-button').click()
+    await new Promise((r) => setTimeout(r, 80))
+    check('compat: a payload without providers still renders',
+      window.document.getElementById('model').value === 'gpt-4.1-mini',
+      window.document.getElementById('model').value)
   }
 
   console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

@@ -34,7 +34,7 @@ pub struct ProviderSettings {
 impl Default for ProviderSettings {
     fn default() -> Self {
         Self {
-            provider: "openai".into(),
+            provider: "groq".into(),
             api_key: String::new(),
             model: String::new(),
             base_url: None,
@@ -60,27 +60,41 @@ impl ProviderSettings {
     }
 }
 
-/// Current default per provider, deliberately conservative and cheap.
+/// Current default per provider.
 ///
-/// `gpt-4.1-mini` and `claude-sonnet-5-5` are both priced for high-volume
-/// screenshot use and accept images. `gemini-2.5-flash` is end-of-life on the
-/// Gemini API (requests now route to `gemini-3.5-flash-lite`), so the newer
-/// model is used directly.
+/// Groq is the primary target. Note that Groq retired its Llama 4 vision
+/// models (`llama-4-scout` on 2026-07-17, `llama-4-maverick` on 2026-03-09) and
+/// their nominated replacements (`openai/gpt-oss-120b`) **do not read images**.
+/// The current image-capable model on Groq is Qwen 3.8 27B, so that is the
+/// default rather than a model id that answers text-only.
+///
+/// Gemini: `gemini-2.5-flash` is end-of-life (requests now route to
+/// `gemini-3.5-flash-lite`), so the newer id is used directly.
 pub fn default_model(provider: &str) -> Option<&'static str> {
     match provider {
+        "groq" => Some("qwen/qwen3.8-27b"),
+        "gemini" => Some("gemini-3.5-flash-lite"),
         "openai" => Some("gpt-4.1-mini"),
         "anthropic" => Some("claude-sonnet-5-5"),
-        "gemini" => Some("gemini-3.5-flash-lite"),
         _ => None,
     }
+}
+
+/// Providers offered in the UI, in the order they appear.
+pub const PROVIDERS: &[&str] = &["groq", "gemini", "openai", "anthropic"];
+
+/// True for a provider that can read an image.
+pub fn supports_vision(provider: &str) -> bool {
+    PROVIDERS.contains(&provider)
 }
 
 /// Display name for the UI.
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
+        "groq" => "Groq",
+        "gemini" => "Google Gemini",
         "openai" => "OpenAI",
         "anthropic" => "Anthropic",
-        "gemini" => "Google Gemini",
         _ => "Unknown provider",
     }
 }
@@ -112,9 +126,12 @@ pub fn ask(
     mode: &Mode,
 ) -> Result<Answer, String> {
     if settings.api_key.trim().is_empty() {
+        // Name the variable for the provider actually selected: telling someone
+        // on Gemini to set GROQ_API_KEY is the kind of message that costs an hour.
         return Err(format!(
-            "Add a {} API key in settings (Settings button, bottom right).",
-            provider_label(&settings.provider)
+            "No {} API key. Put {}=... in .env next to the app, or paste one in Settings.",
+            provider_label(&settings.provider),
+            crate::envfile::variable_for(&settings.provider)
         ));
     }
 
@@ -129,6 +146,7 @@ pub fn ask(
         .map_err(|e| format!("could not create HTTP client: {e}"))?;
 
     let text = match settings.provider.as_str() {
+        "groq" => groq(&client, settings, &model, &image_b64, &prompt)?,
         "openai" => openai(&client, settings, &model, &image_b64, &prompt)?,
         "anthropic" => anthropic(&client, settings, &model, &image_b64, &prompt)?,
         "gemini" => gemini(&client, settings, &model, &image_b64, &prompt)?,
@@ -186,6 +204,88 @@ fn base_url(settings: &ProviderSettings, fallback: &str) -> String {
         .unwrap_or(fallback)
         .trim_end_matches('/')
         .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Groq — OpenAI-compatible chat completions
+// ---------------------------------------------------------------------------
+
+/// Groq speaks the OpenAI chat-completions dialect, so the body is the familiar
+/// `image_url` + data-URL shape. Two Groq-specific limits matter here:
+/// `n` must be 1, and unsupported fields (`logprobs`, `messages[].name`) cause
+/// a 400 - so the body below carries only what is needed.
+fn groq(
+    client: &reqwest::blocking::Client,
+    settings: &ProviderSettings,
+    model: &str,
+    image_b64: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    let url = format!(
+        "{}/chat/completions",
+        base_url(settings, "https://api.groq.com/openai/v1")
+    );
+
+    let body = serde_json::json!({
+        "model": model,
+        "temperature": 0.2,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:image/jpeg;base64,{image_b64}") }
+                },
+                { "type": "text", "text": prompt }
+            ]
+        }]
+    });
+
+    let response = client
+        .post(&url)
+        .bearer_auth(settings.api_key.trim())
+        .json(&body)
+        .send()
+        .map_err(|e| format!("could not reach Groq: {e}"))?;
+
+    let status = response.status();
+    let raw = response.text().unwrap_or_default();
+
+    if !status.is_success() {
+        return Err(http_error("Groq", status.as_u16(), &raw));
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Groq returned unreadable JSON: {e}"))?;
+
+    if let Some(text) = parsed
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|v| v.as_str())
+    {
+        if !text.trim().is_empty() {
+            return Ok(text.trim().to_string());
+        }
+    }
+
+    // A reasoning model that spent its whole budget thinking returns an empty
+    // content string; saying so beats a blank panel.
+    if parsed
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(|v| v.as_str())
+        == Some("length")
+    {
+        return Err(
+            "Groq hit the token limit before answering - try a shorter question or another model."
+                .to_string(),
+        );
+    }
+
+    Err("Groq returned an empty answer.".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +581,60 @@ mod tests {
         assert_eq!(default_model("anthropic"), Some("claude-sonnet-5-5"));
         assert_eq!(default_model("gemini"), Some("gemini-3.5-flash-lite"));
         assert_eq!(default_model("nope"), None);
+    }
+
+    /// Groq is the default, and it is the one provider whose vision lineup was
+    /// gutted. Guard against quietly reverting to a retired or text-only id.
+    #[test]
+    fn the_groq_default_can_actually_read_an_image() {
+        let model = default_model("groq").expect("groq must have a default");
+        assert_eq!(model, "qwen/qwen3.8-27b");
+        for retired in [
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "meta-llama/llama-4-maverick-17b-128e-instruct",
+            "llama-3.3-70b-versatile",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+        ] {
+            assert_ne!(model, retired, "that model cannot read images or is retired");
+        }
+    }
+
+    #[test]
+    fn groq_is_first_and_groq_is_the_default_provider() {
+        assert_eq!(PROVIDERS[0], "groq");
+        assert_eq!(ProviderSettings::default().provider, "groq");
+        assert!(supports_vision("groq"));
+        for provider in PROVIDERS {
+            assert!(supports_vision(provider), "{provider} is offered but cannot read");
+        }
+    }
+
+    #[test]
+    fn a_missing_key_names_the_env_variable_to_set() {
+        let settings = ProviderSettings {
+            provider: "groq".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let shot = crate::capture::Shot {
+            jpeg: vec![0xff, 0xd8],
+            width: 1,
+            height: 1,
+            source: "test".into(),
+        };
+        let err = ask(&settings, &shot, "", &Mode::Quick).unwrap_err();
+        assert!(err.contains("GROQ_API_KEY"), "{err}");
+        assert!(err.contains(".env"), "{err}");
+
+        // The same error for a different provider must name that provider's variable.
+        let gemini = ProviderSettings {
+            provider: "gemini".into(),
+            ..settings.clone()
+        };
+        let err = ask(&gemini, &shot, "", &Mode::Quick).unwrap_err();
+        assert!(err.contains("GEMINI_API_KEY"), "{err}");
+        assert!(!err.contains("GROQ_API_KEY"), "{err}");
     }
 
     #[test]

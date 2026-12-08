@@ -21,3 +21,9 @@ Thumbs.db
 # Logs
 *.log
 npm-debug.log*
+
+# Real API keys live here. Never commit this file; `.env.example` is the
+# tracked template with placeholders only.
+.env
+.env.*
+!.env.example

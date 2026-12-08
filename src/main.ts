@@ -10,11 +10,13 @@ import {
   onProtectionChange,
   protectionStatus,
   runningInTauri,
+  reloadEnv,
   saveSettings,
   setCaptureProtection,
   startDrag,
   resizePanel,
   type AssistEvent,
+  type ProviderOption,
   type PublicSettings,
   type SettingsPatch
 } from './tauri'
@@ -44,12 +46,15 @@ const toastEl = $<HTMLElement>('toast')
 const providerSelect = $<HTMLSelectElement>('provider')
 const apiKeyInput = $<HTMLInputElement>('api-key')
 const keyHint = $<HTMLElement>('key-hint')
+const envHint = $<HTMLElement>('env-hint')
 const modelInput = $<HTMLInputElement>('model')
 const targetSelect = $<HTMLSelectElement>('target')
 const captureHotkey = $<HTMLInputElement>('capture-hotkey')
 const askHotkey = $<HTMLInputElement>('ask-hotkey')
 const systemPrompt = $<HTMLTextAreaElement>('system-prompt')
 const settingsPath = $<HTMLElement>('settings-path')
+const envPath = $<HTMLElement>('env-path')
+const reloadEnvButton = $<HTMLButtonElement>('reload-env')
 const clearKeyButton = $<HTMLButtonElement>('clear-key')
 const saveSettingsButton = $<HTMLButtonElement>('save-settings')
 
@@ -196,7 +201,55 @@ function showView(which: 'answer' | 'settings'): void {
   if (which === 'settings') void loadSettings()
 }
 
+/**
+ * Rebuild the provider dropdown from the backend list.
+ *
+ * The backend is the only place that knows which providers exist and which
+ * `.env` variable each one reads, so the markup stays empty and this fills it.
+ */
+function fillProviders(providers: ProviderOption[], selected: string): void {
+  const wanted = providers.map((p) => p.id).join('|')
+  if (providerSelect.dataset['built'] !== wanted) {
+    providerSelect.replaceChildren(
+      ...providers.map((provider) => {
+        const option = document.createElement('option')
+        option.value = provider.id
+        // A provider whose key is already in .env needs no trip to settings,
+        // so say so inline rather than making the user check.
+        option.textContent = provider.envHasKey
+          ? `${provider.label} — key in .env`
+          : provider.label
+        return option
+      })
+    )
+    providerSelect.dataset['built'] = wanted
+  }
+  // A settings file naming a provider we dropped must not blank the control.
+  if (providers.some((p) => p.id === selected)) providerSelect.value = selected
+}
+
+/** Where the key in force came from, phrased so the fix is obvious. */
+function describeKey(settings: PublicSettings): string {
+  const { configured, hint, source, envVariable, envFile } = settings.key
+  if (source === 'env' && configured) {
+    const where = envFile || '.env'
+    return `Using ${envVariable || 'the API key'} from ${where}.`
+  }
+  if (configured) {
+    return `A key ending in ${hint} is stored locally. Type a new one to replace it.`
+  }
+  const variable =
+    settings.providers.find((p) => p.id === settings.provider)?.envKey || 'GROQ_API_KEY'
+  const first = settings.envSearchPaths[0]
+  return first
+    ? `No key yet. Put ${variable}=... in ${first}, then press Reload.`
+    : `No key yet. Put ${variable}=... in .env next to the app.`
+}
+
 function fillSettings(settings: PublicSettings): void {
+  if (Array.isArray(settings.providers) && settings.providers.length) {
+    fillProviders(settings.providers, settings.provider)
+  }
   providerSelect.value = settings.provider
   modelInput.value = settings.model
   modelInput.placeholder = settings.defaultModel || 'model id'
@@ -206,10 +259,31 @@ function fillSettings(settings: PublicSettings): void {
   captureHotkey.value = settings.captureHotkey || 'CommandOrControl+Shift+S'
   askHotkey.value = settings.askHotkey || 'CommandOrControl+Shift+A'
   apiKeyInput.value = ''
-  keyHint.textContent = settings.key.configured
-    ? `A key ending in ${settings.key.hint} is stored. Type a new one to replace it.`
-    : 'No key stored yet.'
+  keyHint.textContent = describeKey(settings)
   keyHint.dataset['warn'] = String(!settings.key.configured)
+  const overrides = settings.envOverrides ?? []
+  const envValues = settings.envValues ?? { model: '', baseUrl: '', prompt: '' }
+  if (overrides.includes('model') && envValues.model) {
+    modelInput.placeholder = `overridden by .env: ${envValues.model}`
+  }
+  if (overrides.includes('systemPrompt') && envValues.prompt) {
+    systemPrompt.placeholder = `overridden by .env: ${envValues.prompt}`
+  }
+  const envPaths = settings.envSearchPaths ?? []
+  envPath.textContent = envPaths.length
+    ? `API keys are read from ${envPaths[0]}`
+    : 'API keys are read from .env next to the app'
+
+  // Everything that qualifies the key, in one line, so the hint area does not
+  // grow a row per fact.
+  const notes: string[] = []
+  if (overrides.length) {
+    notes.push(
+      `.env overrides ${overrides.join(', ')} — edit .env to change them, not this form.`
+    )
+  }
+  if (envPaths.length > 1) notes.push(`Also checked: ${envPaths.slice(1).join(', ')}`)
+  envHint.textContent = notes.join(' ')
   settingsPath.textContent = `Stored at ${settings.settingsPath}`
   systemPrompt.value = settings.systemPrompt
   clearKeyPending = false
@@ -267,6 +341,25 @@ settingsButton.addEventListener('click', () =>
   showView(answerView.classList.contains('hidden') ? 'answer' : 'settings')
 )
 protectButton.addEventListener('click', () => void toggleProtection())
+reloadEnvButton.addEventListener('click', async () => {
+  reloadEnvButton.disabled = true
+  try {
+    const settings = await reloadEnv()
+    if (!settings) {
+      toast('Only available in the desktop app', 'error')
+      return
+    }
+    fillSettings(settings)
+    toast(
+      settings.key.configured ? 'Found a key in .env' : 'No key found in .env',
+      settings.key.configured ? undefined : 'error'
+    )
+  } catch (error) {
+    toast(String(error), 'error')
+  } finally {
+    reloadEnvButton.disabled = false
+  }
+})
 attachButton.addEventListener('click', () => void askAboutFile())
 copyButton.addEventListener('click', async () => {
   if (!lastAnswer) return

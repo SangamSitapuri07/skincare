@@ -29,13 +29,39 @@ export type AssistEvent = {
   latencyMs: number
 }
 
+export type ProviderOption = {
+  id: string
+  label: string
+  defaultModel: string
+  /** `.env` variable that supplies this provider's key. */
+  envKey: string
+  /** Whether that variable is set in a visible `.env` right now. */
+  envHasKey: boolean
+}
+
+/** Where the key in force came from. The key itself never reaches the webview. */
+export type KeySource = 'env' | 'settings' | 'missing'
+
 export type PublicSettings = {
   provider: string
   providerLabel: string
   model: string
   baseUrl: string
   systemPrompt: string
-  key: { configured: boolean; hint: string }
+  key: {
+    configured: boolean
+    hint: string
+    source: KeySource | string
+    envVariable: string
+    envFile: string
+  }
+  providers: ProviderOption[]
+  /** Field names (model, baseUrl, systemPrompt, apiKey) that .env overrides. */
+  envOverrides: string[]
+  /** The overriding values from .env, for display next to the stored ones. */
+  envValues: { model: string; baseUrl: string; prompt: string }
+  /** Every path searched for `.env`, in order, so the UI can show where to put it. */
+  envSearchPaths: string[]
   defaultModel: string
   settingsPath: string
   captureHotkey: string
@@ -124,6 +150,12 @@ export async function copyAnswer(text: string): Promise<void> {
 export async function getSettings(): Promise<PublicSettings | null> {
   if (!runningInTauri) return null
   return invoke<PublicSettings>('get_settings')
+}
+
+/** Re-read `.env` without restarting. */
+export async function reloadEnv(): Promise<PublicSettings | null> {
+  if (!isTauri()) return null
+  return invoke<PublicSettings>('reload_env')
 }
 
 export async function saveSettings(patch: SettingsPatch): Promise<PublicSettings> {

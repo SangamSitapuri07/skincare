@@ -33,6 +33,7 @@
 
 mod assist;
 mod capture;
+mod envfile;
 mod panel;
 mod providers;
 mod settings;
@@ -309,6 +310,47 @@ fn arm_hotkeys(app: &AppHandle) {
     }
 }
 
+/// Say once, on stderr, where the key came from. `npm run dev` shows this, and
+/// it is the difference between "the app is broken" and "the key is in the
+/// wrong directory".
+fn report_env(app: &AppHandle) {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let (env, files) = envfile::load(Some(dir.clone()));
+    let providers: Vec<&str> = providers::PROVIDERS
+        .iter()
+        .copied()
+        .filter(|id| env.key_for(id).is_some())
+        .collect();
+
+    match files.first() {
+        // A `.env` that exists but sets no key is a different problem from no
+        // `.env` at all, and the message has to distinguish them.
+        Some(file) if providers.is_empty() => eprintln!(
+            "ghost-panel: {} exists but sets no API key; add GROQ_API_KEY=...",
+            file.display()
+        ),
+        Some(file) => eprintln!(
+            "ghost-panel: keys loaded for {} from {}",
+            providers.join(", "),
+            file.display()
+        ),
+        None => {
+            // Name the path the app actually checked, not a generic hint.
+            let paths = envfile::search_paths(Some(dir));
+            eprintln!(
+                "ghost-panel: no .env found; copy .env.example to {} or paste a key in Settings",
+                paths
+                    .first()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| ".env".to_string())
+            );
+        }
+    }
+}
+
 /// Save settings and immediately apply any hotkey change.
 #[tauri::command]
 fn save_settings(app: AppHandle, patch: settings::SettingsPatch) -> Result<settings::PublicSettings, String> {
@@ -354,6 +396,7 @@ pub fn run() {
 
             build_tray(&handle)?;
             arm_hotkeys(&handle);
+            report_env(&handle);
 
             // The flag is set on every platform (harmless where ignored), but
             // the toggle only starts ON where exclusion actually happens.
@@ -379,6 +422,7 @@ pub fn run() {
             assist::capture_and_ask,
             assist::ask_about_file,
             assist::get_settings,
+            assist::reload_env,
             save_settings,
             assist::list_displays,
         ])

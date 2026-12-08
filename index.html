@@ -63,17 +63,15 @@
       <section class="view hidden" id="view-settings">
         <div class="field">
           <label for="provider">Provider</label>
-          <select id="provider">
-            <option value="openai">OpenAI</option>
-            <option value="anthropic">Anthropic</option>
-            <option value="gemini">Google Gemini</option>
-          </select>
+          <!-- Filled from the backend so the list has one source of truth. -->
+          <select id="provider"></select>
         </div>
 
         <div class="field">
           <label for="api-key">API key</label>
-          <input id="api-key" type="password" placeholder="paste key" autocomplete="off" />
+          <input id="api-key" type="password" placeholder="paste key or leave blank to use .env" autocomplete="off" />
           <p class="hint" id="key-hint"></p>
+          <p class="hint" id="env-hint"></p>
         </div>
 
         <div class="field-row">
@@ -112,7 +110,9 @@
 
         <div class="settings-footer">
           <p class="hint" id="settings-path"></p>
+          <p class="hint" id="env-path"></p>
           <div class="settings-buttons">
+            <button class="ghost" id="reload-env" title="Re-read .env without restarting">Reload .env</button>
             <button class="ghost" id="clear-key">Clear key</button>
             <button class="primary" id="save-settings">Save</button>
           </div>
