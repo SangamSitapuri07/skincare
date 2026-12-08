@@ -83,7 +83,6 @@ const SHORTCUTS: Array<{ keys: string; what: string }> = [
   { keys: 'Ctrl + Shift + D', what: 'Send the staged screenshots to the AI' },
   { keys: 'Ctrl + Shift + E', what: 'Debug the code on screen' },
   { keys: 'Ctrl + Shift + M', what: 'Stage another screenshot (up to 3)' },
-  { keys: 'Ctrl + Shift + Y', what: 'Auto-typer: press once to arm, again to type' },
   { keys: 'Alt + C', what: 'Pause / resume typing mid-answer' },
   { keys: 'Alt + K', what: 'Arm typing — the next key you press types it' },
   { keys: 'Alt + N', what: 'Hide the panel from taskbar and Alt-Tab' },
@@ -413,20 +412,16 @@ function toggleDim(): void {
 // Boot
 // ---------------------------------------------------------------------------
 
-/**
- * Arm or fire the auto-typer.
- *
- * The panel marks itself while armed so the state is visible while the user
- * switches to the target window; the second press types.
- */
 /** Reflect typer state on the panel: border, labels, and the Stop button. */
 function setArmed(armed: boolean, chars = 0): void {
   panel.classList.toggle('armed', armed)
   stopButton.classList.toggle('hidden', !armed)
-  typeButton.textContent = armed ? 'Type now' : 'Type'
+  // Armed is not a second thing to press: the next keypress is the trigger, so
+  // the button says what will happen rather than inviting another click.
+  typeButton.textContent = armed ? 'Armed…' : 'Type'
   typeButton.title = armed
-    ? 'Type into the focused window (Ctrl+Shift+Y)'
-    : 'Type the answer (Ctrl+Shift+Y)'
+    ? 'Press any key to type (or click Stop)'
+    : 'Type the answer (Alt+K, then any key)'
   if (armed) setState(`Armed: ${chars} chars`, 'idle')
 }
 
@@ -437,14 +432,17 @@ async function toggleTyper(): Promise<void> {
   }
   try {
     const wasArmed = panel.classList.contains('armed')
-    const chars = await armTyper()
-    // `arm_typer` is a toggle in Rust as well, so mirror whichever way it went.
-    setArmed(!wasArmed, chars)
-    if (!wasArmed) {
-      toast('Armed — press any key to type')
-    } else {
-      toast('Typing…')
+    if (wasArmed) {
+      // Clicking the button again is a cancel, not a second trigger: the
+      // trigger is the keypress in the target window.
+      await cancelTyper()
+      setArmed(false)
+      setState('Typing cancelled', 'idle')
+      return
     }
+    const chars = await armTyper()
+    setArmed(true, chars)
+    toast('Armed — press any key to type')
   } catch (error) {
     setArmed(false)
     setState(String(error), 'error')

@@ -644,20 +644,44 @@ pub struct StagedPayload {
     pub max: usize,
 }
 
-/// Wait for one keypress, then type the last answer into the focused window.
+/// Arm the typer from the panel's Type button: same path as `Alt+K`.
 ///
-/// Nothing is typed until the user presses the trigger key, so a hotkey misfire
-/// costs one keystroke rather than a whole answer landing in the wrong window.
+/// The button arms and returns; the keypress is caught by `hook`, and the
+/// answer is typed by whatever it triggers. It does not type on its own - a
+/// button that fired immediately would have to guess the target window, and it
+/// would type into the panel itself.
 #[tauri::command]
 pub fn arm_typer(app: AppHandle) -> Result<usize, String> {
     let text = app
         .try_state::<LastAnswer>()
         .map(|c| c.get())
         .unwrap_or_default();
+    if text.trim().is_empty() {
+        return Err("No answer to type yet.".to_string());
+    }
     let typer = app
         .try_state::<crate::typer::Typer>()
         .ok_or("the typer is unavailable")?;
-    typer.arm(text)
+    let chars = typer.arm(text)?;
+
+    // The button has no hotkey press behind it, so the listener has to be
+    // started here too. Same one-shot wait, same deadline, same cancel keys.
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        match crate::hook::wait_for_keypress() {
+            crate::hook::ArmOutcome::Triggered => crate::type_last_answer(&app_handle),
+            crate::hook::ArmOutcome::Abandoned(message) => {
+                if let Some(typer) = app_handle.try_state::<crate::typer::Typer>() {
+                    typer.cancel();
+                }
+                if message != "Cancelled." {
+                    notify(&app_handle, &message, true);
+                }
+            }
+        }
+    });
+
+    Ok(chars)
 }
 
 /// Cancel a pending or in-progress typing run.

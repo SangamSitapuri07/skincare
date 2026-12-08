@@ -217,7 +217,7 @@ mod imp {
     /// another window, and claiming one would be a lie the UI shows a tick for.
     pub fn wait_for_keypress() -> ArmOutcome {
         ArmOutcome::Abandoned(
-            "Pressing any key to type needs Windows. Ctrl+Shift+Y types on this platform."
+            "Pressing any key to type needs Windows. The Type button works everywhere."
                 .to_string(),
         )
     }
@@ -268,7 +268,7 @@ mod tests {
         match wait_for_keypress() {
             ArmOutcome::Abandoned(message) => {
                 assert!(message.contains("Windows"), "{message}");
-                assert!(message.contains("Ctrl+Shift+Y"), "{message}");
+                assert!(message.contains("Type button"), "{message}");
             }
             ArmOutcome::Triggered => panic!("no hook exists here to trigger"),
         }

@@ -478,15 +478,25 @@ const ALLOWED = {
     // The Stop button is only available while armed.
     check('typer: Stop appears while armed',
       !doc.getElementById('stop').classList.contains('hidden'))
-    check('typer: the Type button says it will fire now',
-      /Type now/i.test(doc.getElementById('type').textContent),
+
+    // There is no second press to make: the trigger is the user's next
+    // keystroke in whatever window they are typing in, which the panel cannot
+    // see and must not claim to.
+    check('typer: Type does not invite a second click',
+      !/Type now/i.test(doc.getElementById('type').textContent),
+      doc.getElementById('type').textContent)
+    check('typer: the armed label names the real trigger',
+      /arm/i.test(doc.getElementById('type').textContent),
       doc.getElementById('type').textContent)
 
-    // A second press fires; the marker clears.
+    // Clicking again cancels rather than firing: there is nothing to fire
+    // until a key is pressed in the target window.
     doc.getElementById('type').click()
     await new Promise((r) => setTimeout(r, 60))
-    check('typer: a second press fires rather than re-arming', armCount === 2)
-    check('typer: the armed marker clears after firing',
+    check('typer: a second click cancels instead of firing', armCount === 1)
+    check('typer: cancelling calls the backend', 
+      calls.some((c) => c.cmd === 'cancel_typer'))
+    check('typer: the armed marker clears on cancel',
       !doc.getElementById('panel').classList.contains('armed'))
     check('typer: Stop disappears once disarmed',
       doc.getElementById('stop').classList.contains('hidden'))

@@ -252,7 +252,6 @@ same key dismisses it.
 | `Ctrl/Cmd + Shift + D` | Send the last capture to the AI — no second screenshot |
 | `Ctrl/Cmd + Shift + E` | Debug the code on screen: bug, line, corrected snippet |
 | `Ctrl/Cmd + Shift + M` | Stage another screenshot, up to 3, without asking yet |
-| `Ctrl/Cmd + Shift + Y` | Auto-type the answer: arms, press again to type |
 | `Ctrl/Cmd + Shift + X` | Cancel a pending or in-progress typing run |
 | `Ctrl/Cmd + Shift + T` | Start / pause typing into the question box |
 | `Ctrl/Cmd + Shift + R` | Reset the question box and the answer |
@@ -289,7 +288,7 @@ of your next request.
 
 ### Auto-typing the answer
 
-There are two typing paths and they are deliberately different.
+There is one typing path: `Alt+K`, and the **Type** button does the same thing.
 
 #### `Alt+K` — press any key to type
 
@@ -317,17 +316,23 @@ use — so it is worth being precise about what is and is not happening:
 `Ctrl+Shift+X`, the tray's **Cancel typing**, or dismissing the panel with
 `Alt+/` all cancel an armed wait immediately.
 
-#### `Ctrl+Shift+Y` — two presses
+#### The Type button
 
-Focus the target window, press `Ctrl+Shift+Y`. Nothing is typed yet. Press it
-again and it types. This path uses `RegisterHotKey` and no hook of any kind, so
-it is the one that works on every platform and the one to use if you would
-rather not have a keyboard hook installed even briefly.
+The **Type** button in the panel does the same thing as `Alt+K`: it arms, and
+the next key you press anywhere types. Nothing is typed when you click it — a
+button that fired immediately would have to guess the target window, and the
+one it would guess is the panel itself.
 
-The panel draws a border while either path is armed, so the state is visible
-whether or not you remember pressing anything.
+Clicking it again while armed cancels, so the button is never a one-way door.
 
-#### Limits of both
+#### On other platforms
+
+`Alt+K` needs Windows. There is no equivalent elsewhere that can see a keystroke
+aimed at another window, and the app says so rather than showing a shortcut that
+does nothing. The **Type** button is the path on Linux and macOS — it arms the
+same way, and the keypress is caught by the same listener where one exists.
+
+#### Limits
 
 | Limit | Why |
 | --- | --- |
@@ -335,10 +340,6 @@ whether or not you remember pressing anything.
 | Newlines are sent as real `Return` presses | enigo's `text()` stops at the first `\n` and drops the rest, so the answer goes line by line. The final line has no trailing `Return`, so the app never submits on your behalf. |
 | Control characters are stripped | A stray `ESC` from a model answer must not reach a terminal. `\n` and `\t` are the only control characters kept. |
 | 20,000 character ceiling | Long enough for any real answer, small enough that a misfire into the wrong window cannot paste a novel into a chat box. |
-
-`Alt+K` needs Windows. There is no equivalent elsewhere that can see a keystroke
-aimed at another window, and the app says so instead of showing a setting that
-does nothing — `Ctrl+Shift+Y` is the path on Linux and macOS.
 
 ### Leaving auto-typer mode
 
