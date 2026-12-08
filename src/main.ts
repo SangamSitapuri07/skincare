@@ -85,6 +85,8 @@ const SHORTCUTS: Array<{ keys: string; what: string }> = [
   { keys: 'Ctrl + Shift + M', what: 'Stage another screenshot (up to 3)' },
   { keys: 'Ctrl + Shift + Y', what: 'Auto-typer: press once to arm, again to type' },
   { keys: 'Alt + C', what: 'Pause / resume typing mid-answer' },
+  { keys: 'Alt + K', what: 'Any-key trigger (arm, then press any key)' },
+  { keys: 'Alt + N', what: 'Hide the panel from taskbar and Alt-Tab' },
   { keys: 'Ctrl + Shift + X', what: 'Stop typing / leave auto-typer' },
   { keys: 'Ctrl + Shift + T', what: 'Start / pause typing' },
   { keys: 'Ctrl + Shift + R', what: 'Reset the question box' },

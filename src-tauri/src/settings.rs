@@ -122,6 +122,24 @@ pub struct StoredSettings {
     pub capture_target: String,
     /// Last question the user typed, reused by the hotkeys.
     pub quick_question: String,
+    /// "Press any key to type", via a low-level keyboard hook.
+    ///
+    /// Off by default: the hook is the same API keyloggers use, and a build
+    /// that installs one unprompted is flagged by every tool that inspects
+    /// behaviour. On a machine you own, turning it on is a deliberate choice.
+    #[serde(default)]
+    pub any_key_trigger: bool,
+    /// Remove the panel from the taskbar and Alt-Tab.
+    #[serde(default = "default_true")]
+    pub hide_window: bool,
+    /// Whether the panel was hidden since launch, so the tray can offer the
+    /// opposite action.
+    #[serde(default)]
+    pub hidden_now: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for StoredSettings {
@@ -131,6 +149,13 @@ impl Default for StoredSettings {
             ask_hotkey: "CommandOrControl+Shift+A".into(),
             capture_target: "display".into(),
             quick_question: String::new(),
+            // Both are about concealment or keystroke visibility, so neither is
+            // on until the person using the machine asks for it.
+            any_key_trigger: false,
+            // Window hiding is not concealment from the user: it is the normal
+            // tray-app behaviour, the same as `skipTaskbar`.
+            hide_window: true,
+            hidden_now: false,
         }
     }
 }

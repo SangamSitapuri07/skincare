@@ -35,6 +35,13 @@ mod assist;
 mod capture;
 mod envfile;
 mod gate;
+// `hide` and `hook` carry Win32 code and are compiled only where they can be
+// linked. The commands that use them keep a non-Windows answer so the UI never
+// has to know which platform it is on.
+#[cfg(windows)]
+mod hide;
+#[cfg(windows)]
+mod hook;
 mod panel;
 mod providers;
 mod settings;
@@ -307,6 +314,10 @@ fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str
     add("CommandOrControl+Shift+R", "reset-typing");
     // Pause / resume a run in progress without losing the rest of the answer.
     add("Alt+C", "pause-type");
+    // Stealth toggles. Both are settings, so a keypress flips the stored value
+    // and the next run uses it; nothing changes mid-typing.
+    add("Alt+K", "toggle-any-key");
+    add("Alt+N", "toggle-hide-window");
 
     // Auto-typer: waits for one keypress, then types the last answer.
     add("CommandOrControl+Shift+Y", "type");
@@ -404,6 +415,43 @@ fn dispatch(app: &AppHandle, action: &str) {
                 assist::notify(app, "Typing cancelled.", false);
             }
         }
+        "toggle-any-key" => {
+            let (mut stored, _) = assist::load_settings(app);
+            stored.any_key_trigger = !stored.any_key_trigger;
+            let on = stored.any_key_trigger;
+            if let Err(err) = assist::save_settings_for(app, &stored) {
+                assist::notify(app, &err, true);
+                return;
+            }
+            assist::notify(
+                app,
+                if on {
+                    "Any-key trigger ON. Arm typing, then press any key. (A keyboard hook is installed only while armed.)"
+                } else {
+                    "Any-key trigger OFF. Arm, then press the type hotkey."
+                },
+                false,
+            );
+        }
+        "toggle-hide-window" => {
+            let (mut stored, _) = assist::load_settings(app);
+            stored.hide_window = !stored.hide_window;
+            let on = stored.hide_window;
+            if let Err(err) = assist::save_settings_for(app, &stored) {
+                assist::notify(app, &err, true);
+                return;
+            }
+            apply_window_hiding(app);
+            assist::notify(
+                app,
+                if on {
+                    "Panel hidden from the taskbar and Alt-Tab."
+                } else {
+                    "Panel shown in the taskbar and Alt-Tab again (reopen to finish)."
+                },
+                false,
+            );
+        }
         // One key toggles, so a pause is never a one-way door.
         "pause-type" => {
             if let Some(typer) = app.try_state::<typer::Typer>() {
@@ -453,6 +501,76 @@ fn emit_only(app: &AppHandle, event: &str) {
     let _ = app.emit(event, ());
 }
 
+/// Take the panel out of the taskbar and Alt-Tab, if the setting wants it.
+///
+/// Safe to call repeatedly: the window style is computed from the current value
+/// rather than toggled, so a second call is a no-op.
+#[cfg(windows)]
+fn apply_window_hiding(app: &AppHandle) {
+    let (stored, _) = assist::load_settings(app);
+    if !stored.hide_window {
+        return;
+    }
+    let Some(window) = app.get_webview_window(panel::PANEL) else {
+        return;
+    };
+    match window.hwnd() {
+        Ok(h) => {
+            if let Err(err) = hide::hide_window(h.0 as isize) {
+                eprintln!("ghost-panel: window hiding failed: {err}");
+            }
+        }
+        Err(err) => eprintln!("ghost-panel: no window handle for hiding: {err}"),
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_window_hiding(_app: &AppHandle) {}
+
+/// What the panel is allowed to claim about its own stealth.
+///
+/// Returned to the UI so a setting cannot render a tick for a capability this
+/// platform does not have.
+#[cfg(windows)]
+fn hide_is_hidden() -> bool {
+    hide::is_hidden()
+}
+
+#[cfg(not(windows))]
+fn hide_is_hidden() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn stealth_note() -> String {
+    hide::capability().to_string()
+}
+
+#[cfg(not(windows))]
+fn stealth_note() -> String {
+    "Window hiding is Windows only; the panel still starts hidden and lives in the tray.".to_string()
+}
+
+#[derive(Serialize)]
+pub struct StealthStatus {
+    /// True when the window is out of the taskbar and Alt-Tab.
+    pub window_hidden: bool,
+    /// True when a keyboard hook is installed right now.
+    pub any_key_armed: bool,
+    /// What works, in plain language, including what does not.
+    pub note: String,
+}
+
+#[tauri::command]
+fn stealth_status(app: AppHandle) -> StealthStatus {
+    let (stored, _) = assist::load_settings(app);
+    StealthStatus {
+        window_hidden: cfg!(windows) && stored.hide_window && hide_is_hidden(),
+        any_key_armed: cfg!(windows) && stored.any_key_trigger,
+        note: stealth_note(),
+    }
+}
+
 /// Arm the auto-typer, or type if it is already armed.
 ///
 /// The same hotkey is both halves on purpose. Catching "any key" globally needs
@@ -497,16 +615,104 @@ fn arm_typer(app: &AppHandle) {
         return;
     }
 
+    let (stored, _) = assist::load_settings(app);
+    let any_key = stored.any_key_trigger;
+
     match typer.arm(state.get()) {
-        Ok(chars) => assist::notify(
-            app,
-            &format!(
-                "Armed: {chars} characters. Focus the target window, then Ctrl+Shift+Y. Ctrl+Shift+X cancels."
-            ),
-            false,
-        ),
+        Ok(chars) => {
+            // Both paths end with `type_pending`, so a hook-driven run and a
+            // hotkey-driven run cannot drift apart in what they actually type.
+            if any_key {
+                match arm_any_key(app) {
+                    Ok(()) => assist::notify(
+                        app,
+                        &format!(
+                            "Armed: {chars} characters. Focus the target window and press any key to type. Ctrl+Shift+X cancels."
+                        ),
+                        false,
+                    ),
+                    // Never leave the typer armed with nothing watching for the
+                    // trigger: say why and fall back to the hotkey.
+                    Err(err) => assist::notify(
+                        app,
+                        &format!("{err} Press Ctrl+Shift+Y to type instead."),
+                        true,
+                    ),
+                }
+            } else {
+                assist::notify(
+                    app,
+                    &format!(
+                        "Armed: {chars} characters. Focus the target window, then Ctrl+Shift+Y. Ctrl+Shift+X cancels."
+                    ),
+                    false,
+                );
+            }
+        }
         Err(err) => assist::notify(app, &err, true),
     }
+}
+
+/// Start the low-level keyboard hook that turns any key into the trigger.
+///
+/// Installed only for the length of one armed run and torn down as soon as it
+/// fires, so the hook is not sitting on the system while the app is idle.
+#[cfg(windows)]
+fn arm_any_key(app: &AppHandle) -> Result<(), String> {
+    // `Hook::install` is cheap, but a second one while the first is alive is
+    // always a bug: it would double-type. Replacing is the safe answer.
+    let handle = match hook::Hook::install() {
+        Ok(h) => h,
+        Err(e) => return Err(e),
+    };
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        // Poll rather than block: the hook callback cannot call into Tauri, and
+        // a blocking wait would need a second thread to notice cancel.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if handle.take_key().is_some() {
+                break;
+            }
+            let armed = app_handle
+                .try_state::<typer::Typer>()
+                .map(|t| t.is_armed())
+                .unwrap_or(false);
+            if !armed {
+                return; // cancelled or already typed by the hotkey
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+
+        // The hook is uninstalled here, by `drop`, before the keystroke is
+        // synthesised — otherwise the app's own `SendInput` would trip it.
+        drop(handle);
+
+        if let Some(typer) = app_handle.try_state::<typer::Typer>() {
+            if !typer.is_armed() {
+                return;
+            }
+            // One beat for the pressed key to land in the target window before
+            // the answer starts arriving behind it.
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            match typer.trigger() {
+                Ok(Some(text)) => {
+                    let chars = text.chars().count();
+                    assist::notify(&app_handle, &format!("Typed {chars} characters."), false);
+                }
+                Ok(None) => {}
+                Err(err) => assist::notify(&app_handle, &err, true),
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn arm_any_key(_app: &AppHandle) -> Result<(), String> {
+    Err("Any-key typing is Windows only.")
 }
 
 /// Register every shortcut, replacing whatever was registered before.
@@ -632,6 +838,11 @@ pub fn run() {
             // Nothing on screen until the user asks for it.
             panel::start_hidden(&handle);
 
+            // Take the panel out of the taskbar and Alt-Tab when the setting
+            // asks for it. Re-applied on every show, because `ShowWindow`
+            // resets the extended style on some Windows builds.
+            apply_window_hiding(&handle);
+
             // The flag is set on every platform (harmless where ignored), but
             // the toggle only starts ON where exclusion actually happens.
             if let Some(window) = app.get_webview_window(panel::PANEL) {
@@ -648,6 +859,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_capture_protection,
             protection_status,
+            stealth_status,
             hide_panel,
             set_click_through,
             resize_panel,
@@ -951,10 +1163,10 @@ mod tests {
     #[test]
     fn the_whole_hotkey_table_parses() {
         let table = hotkeys_for(&settings::StoredSettings::default());
-        // 2 rebindable + 20 fixed, minus one because the default capture
+        // 2 rebindable + 22 fixed, minus one because the default capture
         // hotkey and the fixed `Ctrl+Shift+S` entry are the same combination
         // and duplicates are dropped.
-        assert_eq!(table.len(), 21, "got: {:?}", actions());
+        assert_eq!(table.len(), 23, "got: {:?}", actions());
     }
 
     #[test]

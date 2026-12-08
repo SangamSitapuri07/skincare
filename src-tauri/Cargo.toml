@@ -43,6 +43,26 @@ rfd = "0.15"
 # clash with the ones Tauri already links.
 enigo = { version = "0.2", default-features = false, features = ["xdo"] }
 
+# Windows-only: the keyboard hook and the process-list hiding.
+#
+# `WH_KEYBOARD_LL` is what makes "press any key to type" possible at all — no
+# other mechanism can see a keystroke that was aimed at another window without
+# taking focus. It is also the exact thing keyloggers use, which is why it is a
+# setting the user turns on rather than something always running.
+#
+# The same crate gives `SetThreadExecutionState` and the Win32 types the
+# process-hiding code needs, without a bindgen build step.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+] }
+
 [features]
 # This feature is used for production builds or when a dev server is not specified.
 # DO NOT REMOVE!!

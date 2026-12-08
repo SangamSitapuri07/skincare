@@ -284,12 +284,33 @@ want the text in, then press `Ctrl+Shift+Y` again and it types. `Ctrl+Shift+X`
 or the tray menu cancels, including mid-run. The panel draws a border while
 armed so the state is obvious.
 
-Why two presses and not "press any key": catching an arbitrary keypress
-system-wide needs a `WH_KEYBOARD_LL` hook, which is the exact mechanism
-anti-cheat and keylogger detection look for. Installing one would undo the point
-of the rest of this app. The hotkey is registered with `RegisterHotKey`, which
-does not hook anything — and it still gives the guarantee that matters: nothing
-is typed until you deliberately ask for it.
+The default is two presses of `Ctrl+Shift+Y`, because catching an arbitrary
+keypress system-wide needs a `WH_KEYBOARD_LL` hook — the same mechanism
+keyloggers use, and the first thing a behavioural scanner flags. The hotkey is
+registered with `RegisterHotKey`, which hooks nothing, and it still gives the
+guarantee that matters: nothing is typed until you deliberately ask for it.
+
+#### "Press any key to type"
+
+There is a real any-key mode, and it is **off by default**. Turn it on with
+`Alt+K` (or `any_key_trigger: true` in `settings.json`). Then arming the typer
+installs the hook, and the first key you press after focusing the target window
+starts typing.
+
+| | Two-press hotkey (default) | Any-key (`Alt+K`) |
+| --- | --- | --- |
+| Keys installed | `RegisterHotKey` only | `WH_KEYBOARD_LL` while armed |
+| Presses to start typing | 2 | 1 |
+| Flagged by behavioural scanners | no | **yes** |
+| Hook alive after typing | never | uninstalled on trigger/cancel/timeout |
+
+What the any-key hook deliberately does **not** do: it records no keys (the
+virtual-key code is read to decide the trigger fired, then dropped), it swallows
+nothing (`CallNextHookEx` always, so your keystroke still reaches the app you
+were typing into), and it is removed within milliseconds of firing — before the
+first `SendInput`, so the app never trips its own hook. `Shift` is excluded as a
+trigger because a shifted capital is part of the answer, not a request to start
+it.
 
 Three limits worth knowing:
 

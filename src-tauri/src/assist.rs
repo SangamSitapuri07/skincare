@@ -123,6 +123,11 @@ pub fn load_settings(app: &AppHandle) -> (StoredSettings, Option<String>) {
     settings::load(config_dir(app))
 }
 
+/// Save settings from outside this module (the stealth toggles in `lib.rs`).
+pub fn save_settings_for(app: &AppHandle, settings: &StoredSettings) -> Result<String, String> {
+    save_settings(app, settings)
+}
+
 fn save_settings(app: &AppHandle, settings: &StoredSettings) -> Result<String, String> {
     let dir = app
         .path()
