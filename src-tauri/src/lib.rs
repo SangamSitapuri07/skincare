@@ -326,7 +326,8 @@ fn dispatch(app: &AppHandle, action: &str) {
             let (stored, _) = assist::load_settings(app);
             assist::send_staged(app, String::new(), providers::Mode::DebugCode);
         }
-        // Arm the typer; the next keypress types the answer.
+        // Arm the typer; later presses emit text (one character or the whole
+        // answer, depending on `GHOST_TYPE_MODE`).
         "type" => arm_typer(app),
         // Summon the panel with the question box ready, so the user can type
         // the question instead of always getting the default prompt.
@@ -394,26 +395,12 @@ fn arm_typer(app: &AppHandle) {
         return;
     };
 
-    // Second press while armed: go.
+    let mode = assist::type_mode(app);
+
+    // Second press while armed. `step` decides what one press means in this
+    // mode, so the hotkey path does not have to branch on it.
     if typer.is_armed() {
-        let app_handle = app.clone();
-        std::thread::spawn(move || {
-            let typer = match app_handle.try_state::<typer::Typer>() {
-                Some(t) => t,
-                None => return,
-            };
-            // A moment for the user's focus change to land before the first
-            // keystroke is synthesised.
-            std::thread::sleep(std::time::Duration::from_millis(350));
-            match typer.trigger() {
-                Ok(Some(text)) => {
-                    let chars = text.chars().count();
-                    assist::notify(&app_handle, &format!("Typed {chars} characters."), false);
-                }
-                Ok(None) => {}
-                Err(err) => assist::notify(&app_handle, &err, true),
-            }
-        });
+        step_typer(app);
         return;
     }
 
@@ -425,16 +412,45 @@ fn arm_typer(app: &AppHandle) {
         return;
     }
 
-    match typer.arm(state.get()) {
-        Ok(chars) => assist::notify(
-            app,
-            &format!(
-                "Armed: {chars} characters. Focus the target window, then Ctrl+Shift+Y. Ctrl+Shift+X cancels."
-            ),
-            false,
-        ),
+    match typer.arm_in(state.get(), mode) {
+        Ok(chars) => {
+            let message = match mode {
+                typer::Mode::Char => format!(
+                    "Armed: {chars} characters, one per press. Focus the target, then Ctrl+Shift+Y for each character. Ctrl+Shift+X cancels."
+                ),
+                typer::Mode::Whole => format!(
+                    "Armed: {chars} characters. Focus the target window, then Ctrl+Shift+Y. Ctrl+Shift+X cancels."
+                ),
+            };
+            assist::notify(app, &message, false);
+        }
         Err(err) => assist::notify(app, &err, true),
     }
+}
+
+/// Emit one character and report progress. Used by the hotkey in `Char` mode.
+fn step_typer(app: &AppHandle) {
+    let Some(typer) = app.try_state::<typer::Typer>() else {
+        return;
+    };
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        // The hotkey itself can land before the target window has focus.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let typer = match app_handle.try_state::<typer::Typer>() {
+            Some(t) => t,
+            None => return,
+        };
+        match typer.step() {
+            Ok(Some(progress)) if progress.finished => assist::notify(
+                &app_handle,
+                &format!("Typed {}/{}. Done.", progress.done, progress.total),
+                false,
+            ),
+            Ok(_) => {}
+            Err(err) => assist::notify(&app_handle, &err, true),
+        }
+    });
 }
 
 /// Register every shortcut, replacing whatever was registered before.
@@ -579,6 +595,7 @@ pub fn run() {
             assist::staged_count,
             assist::clear_staged,
             assist::arm_typer,
+            assist::step_typer,
             assist::cancel_typer,
             assist::ask_about_file,
             assist::list_displays,

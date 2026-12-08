@@ -37,6 +37,9 @@ pub const VAR_ANTHROPIC_KEY: &str = "ANTHROPIC_API_KEY";
 pub const VAR_MODEL: &str = "GHOST_MODEL";
 pub const VAR_BASE_URL: &str = "GHOST_BASE_URL";
 pub const VAR_PROMPT: &str = "GHOST_PROMPT";
+/// `whole` (default) types the whole answer on one press; `char` types one
+/// character per press. Pacing, not concealment — see `typer.rs`.
+pub const VAR_TYPE_MODE: &str = "GHOST_TYPE_MODE";
 
 /// One parsed entry plus where it came from, so the UI can say
 /// "GROQ_API_KEY from /home/you/.config/.../.env" instead of a bare green dot.
@@ -56,6 +59,7 @@ pub struct EnvValues {
     pub model: Option<(String, FromEnv)>,
     pub base_url: Option<(String, FromEnv)>,
     pub prompt: Option<(String, FromEnv)>,
+    pub type_mode: Option<(String, FromEnv)>,
 }
 
 /// The canonical `.env` variable name for a provider, for UI labels.
@@ -165,6 +169,13 @@ pub fn load(app_config_dir: Option<PathBuf>) -> (EnvValues, Vec<PathBuf>) {
                 any = true;
             }
         }
+        if values.type_mode.is_none() {
+            if let Some(v) = first_any(&parsed, &[VAR_TYPE_MODE, "TYPE_MODE"]) {
+                values.type_mode = Some((v, source(VAR_TYPE_MODE, path)));
+                any = true;
+            }
+        }
+
         if values.prompt.is_none() {
             if let Some(v) = first_any(&parsed, &[VAR_PROMPT, "SYSTEM_PROMPT"]) {
                 values.prompt = Some((v, source(VAR_PROMPT, path)));
@@ -323,6 +334,38 @@ GHOST_PROMPT="line one\nline two"
         assert_eq!(get("EMPTY").as_deref(), Some(""));
         assert!(get("not a pair").is_none());
         assert_eq!(get("GHOST_PROMPT").as_deref(), Some("line one\nline two"));
+    }
+
+    /// Build `EnvValues` the way `load` does, from a string, without touching
+    /// the filesystem. `load` searches real paths and a developer's own `.env`
+    /// would win over a temp dir, so a file-based test here would be flaky.
+    fn values_from(raw: &str) -> EnvValues {
+        let parsed = parse(raw);
+        let path = std::path::Path::new("/tmp/test/.env");
+        let mut values = EnvValues::default();
+        if let Some(v) = first_any(&parsed, &[VAR_TYPE_MODE, "TYPE_MODE"]) {
+            values.type_mode = Some((v, source(VAR_TYPE_MODE, path)));
+        }
+        if let Some(v) = first_any(&parsed, &[VAR_GROQ_KEY, "GROQ_KEY"]) {
+            values.groq_key = Some((v, source(VAR_GROQ_KEY, path)));
+        }
+        values
+    }
+
+    #[test]
+    fn the_typing_mode_is_read_from_the_documented_variable() {
+        let values = values_from("GHOST_TYPE_MODE=char\nGROQ_API_KEY=gsk_x\n");
+        let (mode, from) = values.type_mode.expect("GHOST_TYPE_MODE must be picked up");
+        assert_eq!(mode, "char");
+        assert_eq!(from.variable, "GHOST_TYPE_MODE");
+
+        // The short alias is accepted and reported under the canonical name.
+        let values = values_from("TYPE_MODE=char\n");
+        let (_, from) = values.type_mode.expect("TYPE_MODE should be accepted");
+        assert_eq!(from.variable, "GHOST_TYPE_MODE");
+
+        // A key-only file must not invent a mode.
+        assert!(values_from("GROQ_API_KEY=gsk_x\n").type_mode.is_none());
     }
 
     #[test]

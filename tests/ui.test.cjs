@@ -434,6 +434,8 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
         if (cmd === 'staged_count') return { count: 0, max: 3 }
         if (cmd === 'arm_typer') { armCount++; return 42 }
+        // A press while armed advances the run. Whole mode: one press finishes.
+        if (cmd === 'step_typer') return { done: 42, total: 42, finished: true }
         return null
       }
     })
@@ -463,10 +465,14 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       /Type now/i.test(doc.getElementById('type').textContent),
       doc.getElementById('type').textContent)
 
-    // A second press fires; the marker clears.
+    // A second press advances the run; it must not re-arm from scratch.
+    const armsBefore = armCount
     doc.getElementById('type').click()
     await new Promise((r) => setTimeout(r, 60))
-    check('typer: a second press fires rather than re-arming', armCount === 2)
+    check('typer: a second press advances the run rather than re-arming',
+      armCount === armsBefore, `arm_typer called ${armCount - armsBefore} more time(s)`)
+    check('typer: a second press asks the backend to advance',
+      calls.some((c) => c.cmd === 'step_typer'))
     check('typer: the armed marker clears after firing',
       !doc.getElementById('panel').classList.contains('armed'))
     check('typer: Stop disappears once disarmed',
@@ -503,6 +509,85 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       !failing.window.document.getElementById('panel').classList.contains('armed'))
     check('typer: the failure is shown',
       /no answer/.test(text(failing.window, 'state')), text(failing.window, 'state'))
+  }
+
+  // ---------- 15. one character per press ----------
+  {
+    // GHOST_TYPE_MODE=char: each press emits exactly one character and the
+    // panel keeps showing progress until the answer runs out.
+    let done = 0
+    const total = 5
+    const { window } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
+        if (cmd === 'staged_count') return { count: 0, max: 3 }
+        if (cmd === 'arm_typer') return total
+        if (cmd === 'step_typer') {
+          done++
+          return { done, total, finished: done >= total }
+        }
+        return null
+      }
+    })
+    const doc = window.document
+    const typeButton = doc.getElementById('type')
+
+    typeButton.click()
+    await new Promise((r) => setTimeout(r, 60))
+    check('char: arming still marks the panel',
+      doc.getElementById('panel').classList.contains('armed'))
+
+    // Each press types one character and keeps the panel armed.
+    for (let i = 1; i <= total; i++) {
+      typeButton.click()
+      await new Promise((r) => setTimeout(r, 60))
+      const armed = doc.getElementById('panel').classList.contains('armed')
+      if (i < total) {
+        check(`char: press ${i} stays armed`, armed, `armed=${armed}`)
+        check(`char: press ${i} reports progress`,
+          new RegExp(`${i}/${total}`).test(text(window, 'state')), text(window, 'state'))
+      } else {
+        check('char: the last character disarms', !armed, `armed=${armed}`)
+      }
+    }
+    check('char: the run ends with a Done state',
+      /Typed/i.test(text(window, 'state')), text(window, 'state'))
+    check('char: Stop is hidden once the answer is exhausted',
+      doc.getElementById('stop').classList.contains('hidden'))
+
+    // A press after the end re-arms rather than stepping past the answer.
+    const armsBefore = done
+    typeButton.click()
+    await new Promise((r) => setTimeout(r, 60))
+    check('char: pressing Type after the end re-arms instead of over-typing',
+      done === armsBefore, `step_typer called ${done - armsBefore} extra time(s)`)
+    check('char: re-arming shows the panel armed again',
+      doc.getElementById('panel').classList.contains('armed'))
+
+    // If the backend says nothing is armed (a cancel landed elsewhere), the
+    // panel must not sit there claiming to be armed.
+    const cancelled = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
+        if (cmd === 'staged_count') return { count: 0, max: 3 }
+        if (cmd === 'arm_typer') return 3
+        if (cmd === 'step_typer') return null
+        return null
+      }
+    })
+    const cdoc = cancelled.window.document
+    cdoc.getElementById('type').click()
+    await new Promise((r) => setTimeout(r, 60))
+    check('char: the panel arms first', cdoc.getElementById('panel').classList.contains('armed'))
+    cdoc.getElementById('type').click()
+    await new Promise((r) => setTimeout(r, 60))
+    // step_typer returned null, so the UI falls through to arming again: the
+    // point is that it does not claim progress it did not make.
+    check('char: a null step does not invent progress',
+      !/Typing \d+\/\d+/.test(text(cancelled.window, 'state')),
+      text(cancelled.window, 'state'))
   }
 
   console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

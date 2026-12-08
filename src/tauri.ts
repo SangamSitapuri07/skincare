@@ -150,6 +150,24 @@ export async function armTyper(): Promise<number> {
   return invoke<number>('arm_typer')
 }
 
+/** How far through the answer a single press got. */
+export type TyperProgress = {
+  done: number
+  total: number
+  finished: boolean
+}
+
+/**
+ * Advance the typing run by one press.
+ *
+ * Returns the character just typed and progress, or `null` when nothing is
+ * armed. The whole-answer path is `armTyper` pressed twice.
+ */
+export async function stepTyper(): Promise<TyperProgress | null> {
+  if (!runningInTauri) requireTauri('Auto-typing')
+  return invoke<TyperProgress | null>('step_typer')
+}
+
 export async function cancelTyper(): Promise<void> {
   if (!runningInTauri) return
   await invoke('cancel_typer')

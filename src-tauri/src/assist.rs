@@ -590,10 +590,12 @@ pub struct StagedPayload {
     pub max: usize,
 }
 
-/// Wait for one keypress, then type the last answer into the focused window.
+/// Arm the typer with the last answer.
 ///
-/// Nothing is typed until the user presses the trigger key, so a hotkey misfire
-/// costs one keystroke rather than a whole answer landing in the wrong window.
+/// Nothing is typed by this call: arming only parks the text. What a later
+/// press emits depends on `GHOST_TYPE_MODE` — the whole answer, or one
+/// character. Returns the character count so the panel can say how much is
+/// queued.
 #[tauri::command]
 pub fn arm_typer(app: AppHandle) -> Result<usize, String> {
     let text = app
@@ -603,7 +605,31 @@ pub fn arm_typer(app: AppHandle) -> Result<usize, String> {
     let typer = app
         .try_state::<crate::typer::Typer>()
         .ok_or("the typer is unavailable")?;
-    typer.arm(text)
+    let mode = type_mode(&app);
+    typer.arm_in(text, mode)
+}
+
+/// Advance the run by one press: one character in char mode, the whole answer
+/// in whole mode. Returns `{done, total, finished}` or `None` when not armed.
+#[tauri::command]
+pub fn step_typer(app: AppHandle) -> Result<Option<crate::typer::Progress>, String> {
+    let typer = app
+        .try_state::<crate::typer::Typer>()
+        .ok_or("the typer is unavailable")?;
+    typer.step()
+}
+
+/// The typing mode named in `.env`, re-read on every call.
+pub fn type_mode(app: &AppHandle) -> crate::typer::Mode {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let (env, _) = envfile::load(Some(dir));
+    env.type_mode
+        .as_ref()
+        .map(|(v, _)| crate::typer::Mode::from_env(v))
+        .unwrap_or(crate::typer::Mode::Whole)
 }
 
 /// Cancel a pending or in-progress typing run.

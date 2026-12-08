@@ -161,7 +161,7 @@ npm run build   # tauri build — installer in src-tauri/target/release/bundle
 Frontend-only checks (no Rust, no API key, no browser):
 
 ```bash
-npm run check   # typecheck + build + 95 behaviour checks
+npm run check   # typecheck + build + 112 behaviour checks
 ```
 
 Rust unit tests cover the parts that are pure logic — downscaling, prompt
@@ -251,6 +251,27 @@ Three limits worth knowing:
 The ceiling is 20,000 characters — long enough for any real answer, small enough
 that a misfire into the wrong window cannot paste a novel into a chat box.
 
+### One character per press
+
+`GHOST_TYPE_MODE` in `.env` decides how much one press emits:
+
+```bash
+GHOST_TYPE_MODE=whole   # default: one press types the entire answer
+GHOST_TYPE_MODE=char    # one press types exactly one character
+```
+
+In `char` mode you arm once with `Ctrl+Shift+Y`, then every press emits the next
+character. The panel shows `Typing 12/340` as you go, `Stop` stays available the
+whole time, and the last character disarms automatically — you never press a key
+that emits nothing.
+
+This is a pacing control, not a concealment one, and the distinction is worth
+being precise about. Both modes type through the same hotkey-triggered
+`SendInput` call, so a keystroke log shows `Ctrl+Shift+Y` repeated either way.
+What `char` buys you is control over speed and a cheaper misfire: one character
+into the wrong window instead of hundreds. It does not, and is not intended to,
+make the output indistinguishable from handwriting.
+
 ### Leaving auto-typer mode
 
 Auto-typing is a mode, and it is linked to the panel rather than floating free:
@@ -306,7 +327,7 @@ src-tauri/src/
   assist.rs     the pipeline: hide → capture → ask → show, plus stage events
   capture.rs    xcap capture (WGC on Windows), downscale, JPEG encode, base64
   envfile.rs    `.env` parsing, lookup order, which key belongs to which provider
-  typer.rs      types the answer into the focused window, line by line
+  typer.rs      types the answer into the focused window, whole or char-by-char
   providers.rs  Groq / Gemini / OpenAI / Anthropic requests and error shaping
   settings.rs   resolves .env into what a request uses; remembers hotkeys/question
   panel.rs      panel protection, drag, resize, hide-for-capture, tray helpers
@@ -314,7 +335,7 @@ src/
   main.ts       panels, views, answer rendering (text only), no settings form
   tauri.ts      typed command wrappers; browser mode fails honestly
 tests/
-  ui.test.cjs   95 behaviour checks against the built bundle (jsdom)
+  ui.test.cjs   112 behaviour checks against the built bundle (jsdom)
 ```
 
 Details that were deliberate, not incidental:
