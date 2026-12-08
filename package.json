@@ -1,0 +1,28 @@
+{
+  "name": "ghost-panel",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Always-on-top panel that screen recorders do not capture",
+  "scripts": {
+    "dev:web": "vite --port 1420 --strictPort",
+    "build:web": "vite build",
+    "preview:web": "vite preview --port 1420 --host 0.0.0.0",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm run build:web && npm test",
+    "test": "node tests/ui.test.cjs",
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-global-shortcut": "^2.4.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "typescript": "^7.0.2",
+    "vite": "^7.3.8",
+    "jsdom": "^27.0.0"
+  }
+}

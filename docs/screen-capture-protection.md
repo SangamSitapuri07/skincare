@@ -1,0 +1,94 @@
+# Hiding a window from screen recorders
+
+Research notes behind Ghost Panel. Short version: there is exactly one
+supported API that does this, it works on Windows, and Apple removed its
+effect on macOS 15.
+
+## The APIs
+
+### Windows — `SetWindowDisplayAffinity`
+
+```c
+BOOL SetWindowDisplayAffinity(HWND hWnd, DWORD dwAffinity);
+```
+
+| Value | What a capture sees |
+| --- | --- |
+| `WDA_NONE` `0x00` | The window, normally. |
+| `WDA_MONITOR` `0x01` | A black rectangle where the window is. Works back to Windows 7. |
+| `WDA_EXCLUDEFROMCAPTURE` `0x11` | Nothing at all — the desktop behind the window shows through. Windows 10 2004 (build 19041)+ only. |
+
+`WDA_EXCLUDEFROMCAPTURE` is enforced by DWM: the window is composited to the
+physical display but not into the frame handed to capture clients. It is
+respected by desktop duplication (OBS Display Capture, most screenshot tools),
+Windows.Graphics.Capture (Windows 10 1903+ / OBS 26+ Window Capture), and the
+share paths used by Zoom, Teams, Meet and Discord.
+
+Limits that matter in practice:
+
+- **Top-level windows only.** Child windows inherit; you cannot protect a single
+  control. Every dialog/popup is a separate HWND that starts unprotected.
+- **DWM must be composing.** Remote Desktop sessions can disable it.
+- **Not DRM.** Microsoft says so explicitly. `PrintWindow` can read a protected
+  window directly; a phone camera sees the screen.
+- **Some recorders notice.** NVIDIA ShadowPlay / Instant Replay stops recording
+  and notifies when a protected window appears. `WDA_EXCLUDEFROMCAPTURE` is far
+  less conspicuous than `WDA_MONITOR`.
+
+Framework support:
+
+| Framework | Call |
+| --- | --- |
+| Electron | `win.setContentProtection(true)` → `WDA_EXCLUDEFROMCAPTURE` |
+| Tauri 2 | `window.set_content_protected(true)` → same; config key `contentProtected` |
+| Win32 | `SetWindowDisplayAffinity(hwnd, 0x11)` |
+
+### macOS — `NSWindow.sharingType`
+
+```swift
+window.sharingType = .none   // NSWindowSharingNone
+```
+
+- macOS ≤ 14: excluded from legacy `CGWindowListCreateImage` capture, and in
+  practice from ScreenCaptureKit on 12.3–14.
+- macOS 15 (Sequoia) and later: **ignored by ScreenCaptureKit**, which is what
+  QuickTime, current Zoom, Teams, Meet-on-Chrome and OBS use. The call still
+  returns success. Apple's documented position is that no public API prevents
+  screen capture. Chromium works around it with an undocumented API that will
+  not pass App Store review.
+- `screencapture`, Cmd+Shift+3/4/5 and some older apps still use legacy paths,
+  so behaviour is inconsistent rather than uniformly broken.
+
+### Linux
+
+No compositor-level exclusion on X11 or Wayland. Third-party compositors could
+in theory implement one, but no mainstream one does. The only portable answer is
+"do not show the window while recording".
+
+## The approaches people try first
+
+| Approach | Why it fails |
+| --- | --- |
+| Detect the recorder, then hide | No supported API to ask "is a capture running?" on Windows/macOS. Process-name sniffing is brittle, race-prone, and breaks on every recorder update. |
+| `SetLayeredWindowAttributes` with alpha 0 | Makes the window invisible to *you* too, or requires flickering it during capture. |
+| An always-on-top "shield" window | Shows up in the capture itself. |
+| A browser page | Absolutely not — the tab is inside the window being recorded; nothing a page does can escape that. |
+| PiP / separate display | Works, but is not "invisible". |
+
+## What Ghost Panel does about the gaps
+
+1. Platform-appropriate API call, with the black-box fallback documented rather
+   than hidden.
+2. **Panic-hide on a global hotkey** — the one method that works everywhere,
+   because a window that is not on screen is not in any frame.
+3. A visible status line that reports the platform's real capability, so nobody
+   trusts a "success" that Apple silently ignores.
+
+## Testing your setup
+
+1. Open the panel, confirm the status line reads protected.
+2. Record with the recorder you actually use, at the quality you actually use.
+3. Watch the recording: the panel should be missing (Windows) or missing-with-a
+   caveat (macOS ≤14) — not a black box, and not present.
+4. Test the panic hotkey while recording; it must vanish from the recording too.
+5. Repeat after OS and recorder updates. This behaviour is not contractual.
