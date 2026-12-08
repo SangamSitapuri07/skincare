@@ -11,10 +11,41 @@
       <header class="bar" data-drag>
         <span class="state" id="state">Ready</span>
         <div class="bar-actions">
+          <button class="icon" id="signout-button" title="Sign out of this install" aria-label="Sign out">⏻</button>
           <button class="icon" id="shortcuts-button" title="Shortcuts (Alt+H)" aria-label="Shortcuts">?</button>
           <button class="icon" id="hide" title="Hide (Alt+/) " aria-label="Hide">✕</button>
         </div>
       </header>
+
+      <!-- Sign-in view. Shown instead of the answer view when the server says
+           this install has no access (or has had it revoked). -->
+      <section class="view hidden" id="view-login">
+        <p class="login-hint" id="login-hint">Sign in with the code you were given.</p>
+        <div class="login-row">
+          <input
+            id="login-code"
+            class="login-code"
+            type="text"
+            inputmode="numeric"
+            maxlength="8"
+            placeholder="12345678"
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </div>
+        <div class="login-row">
+          <input
+            id="login-pass"
+            class="login-pass"
+            type="password"
+            placeholder="password"
+            autocomplete="off"
+          />
+          <button class="primary" id="login-go">Sign in</button>
+        </div>
+        <p class="login-error" id="login-error"></p>
+        <p class="login-quota" id="login-quota"></p>
+      </section>
 
       <!-- Answer view -->
       <section class="view" id="view-answer">

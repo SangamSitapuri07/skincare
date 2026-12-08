@@ -48,6 +48,52 @@ export async function setCaptureProtection(enabled: boolean): Promise<boolean> {
   return invoke<boolean>('set_capture_protection', { enabled })
 }
 
+/// What the server says about this install: signed in, allowed, and how much
+/// budget is left. Mirrors `AccessView` in `lib.rs`.
+export type AccessView = {
+  signed_in: boolean
+  allowed: boolean
+  message: string
+  code: string
+  display_name: string
+  used_today: number
+  token_limit: number
+  remaining_tokens: number
+  request_limit: number
+  remaining_requests: number
+  is_admin: boolean
+}
+
+export async function accessStatus(): Promise<AccessView> {
+  if (!runningInTauri) {
+    // A browser tab has no native session; say so instead of pretending.
+    return {
+      signed_in: false,
+      allowed: false,
+      message: 'Run the desktop app to sign in.',
+      code: '',
+      display_name: '',
+      used_today: 0,
+      token_limit: 0,
+      remaining_tokens: 0,
+      request_limit: 0,
+      remaining_requests: 0,
+      is_admin: false,
+    }
+  }
+  return invoke<AccessView>('access_status')
+}
+
+export async function accessSignIn(code: string, password: string): Promise<AccessView> {
+  if (!runningInTauri) requireTauri('Sign-in')
+  return invoke<AccessView>('access_sign_in', { code, password })
+}
+
+export async function accessSignOut(): Promise<AccessView> {
+  if (!runningInTauri) requireTauri('Sign-out')
+  return invoke<AccessView>('access_sign_out')
+}
+
 export async function protectionStatus(): Promise<ProtectionPayload> {
   if (!runningInTauri) {
     return {

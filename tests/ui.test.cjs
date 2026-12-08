@@ -31,7 +31,7 @@ const check = (name, cond, detail) => {
 const html = fs.readFileSync(path.join(ROOT, 'dist/index.html'), 'utf8')
 const inline = html.replace(/<script[^>]*src="[^"]*"[^>]*><\/script>/, '')
 
-async function boot({ tauri, invokeImpl }) {
+async function boot({ tauri, invokeImpl, access }) {
   const dom = new JSDOM(inline, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'http://localhost/' })
   const { window } = dom
   const calls = []
@@ -50,6 +50,10 @@ async function boot({ tauri, invokeImpl }) {
         return id ?? 1
       }
       if (cmd === 'plugin:event|unlisten') return null
+      // Access is a precondition, not the subject, of most of these tests: give
+      // them a granted install unless the case is about the gate itself.
+      if (cmd === 'access_status' && access === undefined) return ALLOWED
+      if (cmd === 'access_status' && access !== undefined) return access
       return invokeImpl(cmd, args)
     },
     transformCallback: (cb) => {
@@ -78,6 +82,21 @@ async function boot({ tauri, invokeImpl }) {
 }
 
 const text = (window, id) => window.document.getElementById(id)?.textContent ?? ''
+
+// What the backend returns for a granted install. Mirrors `AccessView`.
+const ALLOWED = {
+  signed_in: true,
+  allowed: true,
+  message: '',
+  code: '12345678',
+  display_name: 'tester',
+  used_today: 1200,
+  token_limit: 20000,
+  remaining_tokens: 18800,
+  request_limit: 50,
+  remaining_requests: 48,
+  is_admin: false
+}
 
 ;(async () => {
   // ---------- 1. browser preview ----------
@@ -503,6 +522,125 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       !failing.window.document.getElementById('panel').classList.contains('armed'))
     check('typer: the failure is shown',
       /no answer/.test(text(failing.window, 'state')), text(failing.window, 'state'))
+  }
+
+  // ---------- 9. the access gate ----------
+  {
+    // No session: the sign-in card is what opens, and nothing else is usable.
+    const { window, calls } = await boot({
+      tauri: true,
+      access: {
+        ...ALLOWED,
+        signed_in: false,
+        allowed: false,
+        message: 'Sign in with the code and password you were given.',
+        code: '',
+        display_name: '',
+        remaining_tokens: 0,
+        remaining_requests: 0
+      },
+      invokeImpl: async () => null
+    })
+
+    const login = window.document.getElementById('view-login')
+    const answerPane = window.document.getElementById('view-answer')
+    check('gate: the sign-in card is shown when there is no session',
+      !login.classList.contains('hidden'))
+    check('gate: the answer view is not shown at the same time',
+      answerPane.classList.contains('hidden'))
+    check('gate: the reason is printed',
+      /sign in with the code/i.test(text(window, 'login-error')), text(window, 'login-error'))
+    check('gate: Ask is disabled without access',
+      window.document.getElementById('ask').disabled === true)
+
+    // A refused sign-in must not pretend to have worked.
+    window.document.getElementById('login-code').value = '12345678'
+    window.document.getElementById('login-pass').value = 'wrong'
+    window.document.getElementById('login-go').click()
+    await new Promise((r) => setTimeout(r, 80))
+    check('gate: a refused sign-in leaves the card up',
+      !window.document.getElementById('view-login').classList.contains('hidden'))
+  }
+
+  // ---------- 10. a revoked install ----------
+  {
+    const { window } = await boot({
+      tauri: true,
+      access: {
+        ...ALLOWED,
+        signed_in: false,
+        allowed: false,
+        message: 'Access revoked. This install no longer has permission.',
+        remaining_tokens: 0,
+        remaining_requests: 0
+      },
+      invokeImpl: async () => null
+    })
+
+    check('revoked: the message says revoked',
+      /revoked/i.test(text(window, 'login-error')), text(window, 'login-error'))
+    check('revoked: the answer pane stays hidden',
+      window.document.getElementById('view-answer').classList.contains('hidden'))
+    check('revoked: Ask is disabled',
+      window.document.getElementById('ask').disabled === true)
+  }
+
+  // ---------- 11. signed in but out of budget ----------
+  {
+    const { window } = await boot({
+      tauri: true,
+      access: {
+        ...ALLOWED,
+        allowed: false,
+        message: "Today's limit is used up. It resets at midnight UTC.",
+        remaining_tokens: 0,
+        remaining_requests: 0
+      },
+      invokeImpl: async () => null
+    })
+
+    check('exhausted: the card explains the limit',
+      /limit is used up/i.test(text(window, 'login-error')), text(window, 'login-error'))
+    check('exhausted: the quota line shows what was used',
+      /20,000/.test(text(window, 'login-quota')), text(window, 'login-quota'))
+    check('exhausted: Ask is disabled until the reset',
+      window.document.getElementById('ask').disabled === true)
+  }
+
+  // ---------- 12. a granted install ----------
+  {
+    const { window } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'Windows: compositor drops this panel.' }
+        return null
+      }
+    })
+
+    check('granted: the answer view is shown',
+      !window.document.getElementById('view-answer').classList.contains('hidden'))
+    check('granted: the sign-in card is hidden',
+      window.document.getElementById('view-login').classList.contains('hidden'))
+    check('granted: Ask is usable',
+      window.document.getElementById('ask').disabled === false)
+    check('granted: the remaining budget is on screen',
+      /18,800/.test(text(window, 'state')), text(window, 'state'))
+  }
+
+  // ---------- 13. the code field only accepts digits ----------
+  {
+    const { window } = await boot({
+      tauri: true,
+      invokeImpl: async () => null
+    })
+
+    const code = window.document.getElementById('login-code')
+    code.value = '12ab34cd5678901'
+    code.dispatchEvent(new window.Event('input'))
+    check('login: letters are stripped from the code',
+      code.value === '12345678', code.value)
+    check('login: the code is capped at eight digits',
+      code.value.length === 8, code.value)
   }
 
   console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

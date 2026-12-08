@@ -76,7 +76,7 @@ fn emit_error(app: &AppHandle, message: String) {
     emit(app, event);
 }
 
-fn config_dir(app: &AppHandle) -> std::path::PathBuf {
+pub(crate) fn config_dir(app: &AppHandle) -> std::path::PathBuf {
     app.path()
         .app_config_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."))
@@ -130,6 +130,20 @@ pub fn run(app: AppHandle, question: String) {
 /// `run`, but with a prompt mode. `Quick` is the plain screenshot-and-ask
 /// path; the other modes change only the instruction, not the plumbing.
 pub fn run_with_mode(app: AppHandle, question: String, mode: providers::Mode) {
+    // Access is checked before a single pixel is captured. Doing it later would
+    // mean an unlicensed install could still watch the screen and would only
+    // fail at the network call, which looks like a bug rather than a refusal.
+    let status = crate::refresh_access(&app);
+    if !status.allowed {
+        if let Some(window) = panel::panel(&app) {
+            if !window.is_visible().unwrap_or(false) {
+                let _ = window.show();
+            }
+        }
+        emit_error(&app, status.message);
+        return;
+    }
+
     if let Some(window) = panel::panel(&app) {
         if !window.is_visible().unwrap_or(false) {
             let _ = window.show();

@@ -34,6 +34,7 @@
 mod assist;
 mod capture;
 mod envfile;
+mod gate;
 mod panel;
 mod providers;
 mod settings;
@@ -51,6 +52,32 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 /// Last protection state this app asked the OS for. Tauri cannot read the flag
 /// back, so this is the source of truth for what a toggle switches *to*.
 struct ProtectionState(Mutex<bool>);
+
+/// Where the session and machine binding live, and what the server last said
+/// about this install. `None` means the launch check has not run yet.
+struct Access {
+    dir: std::path::PathBuf,
+    grant: Mutex<Option<gate::Grant>>,
+}
+
+impl Access {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            dir,
+            grant: Mutex::new(None),
+        }
+    }
+
+    fn set(&self, grant: Option<gate::Grant>) {
+        if let Ok(mut slot) = self.grant.lock() {
+            *slot = grant;
+        }
+    }
+
+    fn get(&self) -> Option<gate::Grant> {
+        self.grant.lock().ok().and_then(|slot| slot.clone())
+    }
+}
 
 impl Default for ProtectionState {
     fn default() -> Self {
@@ -532,6 +559,14 @@ pub fn run() {
         .setup(|app| {
             let handle: AppHandle = app.handle().clone();
 
+            // Where the session lives, and the last thing the server said about
+            // this install. Registered before anything can ask for it.
+            let config_dir = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            app.manage(Access::new(config_dir));
+
             if let Some(window) = app.get_webview_window(panel::PANEL) {
                 let _ = window.set_always_on_top(true);
 
@@ -572,6 +607,10 @@ pub fn run() {
             resize_panel,
             start_drag,
             copy_answer,
+            access_status,
+            access_cached,
+            access_sign_in,
+            access_sign_out,
             assist::capture_and_ask,
             assist::ask_last_shot,
             assist::capture_stage,
@@ -585,6 +624,207 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// Run blocking network work on a thread of its own.
+///
+/// `reqwest::blocking` builds a small runtime internally, and creating or
+/// dropping one on a thread that is already inside an async runtime is a
+/// documented way to panic. Tauri decides which thread a command runs on, so
+/// the safe move is to not care: hand the job to a plain thread and wait for
+/// the answer with a deadline. The alternative — assuming a particular thread —
+/// works until the day it doesn't.
+fn off_thread<T, E, F>(job: F) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: From<String> + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(job());
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(result) => result,
+        // The job thread panicked or hung past the deadline. A timeout is a
+        // failure like any other, so it goes back through the caller's own error
+        // type rather than aborting the app.
+        Err(_) => Err(E::from("the server did not answer in time".to_string())),
+    }
+}
+
+/// The endpoint this build talks to.
+///
+/// `GHOST_BASE_URL` in `.env` wins, so one build can be pointed at a different
+/// deployment without a rebuild; a bare environment variable is the fallback
+/// for a shell that sets it before launching.
+fn api_base(app: &AppHandle) -> String {
+    let env = envfile::load(Some(assist::config_dir(app))).0;
+    let override_url = env
+        .base_url
+        .as_ref()
+        .map(|(value, _)| value.clone())
+        .or_else(|| std::env::var(envfile::VAR_BASE_URL).ok());
+    gate::api_base(override_url.as_deref())
+}
+
+/// What the panel is allowed to render: signed in or not, and why not.
+#[derive(Serialize)]
+pub struct AccessView {
+    pub signed_in: bool,
+    pub allowed: bool,
+    pub message: String,
+    pub code: String,
+    pub display_name: String,
+    pub used_today: i64,
+    pub token_limit: i64,
+    pub remaining_tokens: i64,
+    pub request_limit: i64,
+    pub remaining_requests: i64,
+    pub is_admin: bool,
+}
+
+impl AccessView {
+    fn denied(reason: &gate::Denied, signed_in: bool) -> Self {
+        Self {
+            signed_in,
+            allowed: false,
+            message: reason.message(),
+            code: String::new(),
+            display_name: String::new(),
+            used_today: 0,
+            token_limit: 0,
+            remaining_tokens: 0,
+            request_limit: 0,
+            remaining_requests: 0,
+            is_admin: false,
+        }
+    }
+
+    fn allowed(grant: &gate::Grant) -> Self {
+        Self {
+            signed_in: true,
+            allowed: grant.can_ask(),
+            message: if grant.can_ask() {
+                String::new()
+            } else {
+                gate::Denied::Exhausted.message()
+            },
+            code: grant.code.clone(),
+            display_name: grant.display_name.clone(),
+            used_today: grant.used_today,
+            token_limit: grant.token_limit,
+            remaining_tokens: grant.remaining_tokens,
+            request_limit: grant.request_limit,
+            remaining_requests: grant.remaining_requests,
+            is_admin: grant.is_admin,
+        }
+    }
+}
+
+/// Ask the server whether this install still has access.
+///
+/// Called on launch, before every question, and by the panel when it wants to
+/// draw the quota line. A revoked install is signed out locally as well, so the
+/// next launch goes straight to the sign-in card instead of retrying a token
+/// the server has already dropped.
+pub(crate) fn refresh_access(app: &AppHandle) -> AccessView {
+    let dir = assist::config_dir(app);
+    let Some(session) = gate::load(&dir) else {
+        if let Some(state) = app.try_state::<Access>() {
+            state.set(None);
+        }
+        return AccessView::denied(&gate::Denied::NoSession, false);
+    };
+
+    if !gate::binding_ok(&dir, &session.code) {
+        gate::clear(&dir);
+        if let Some(state) = app.try_state::<Access>() {
+            state.set(None);
+        }
+        return AccessView::denied(&gate::Denied::Revoked, false);
+    }
+
+    let base = api_base(app);
+    let token = session.token.clone();
+    // `Denied` is `Send`, so the server's reason survives the thread hop without
+    // being flattened into a string.
+    let verdict = off_thread(move || gate::check(&base, &token));
+
+    match verdict {
+        Ok(grant) => {
+            if let Some(state) = app.try_state::<Access>() {
+                state.set(Some(grant.clone()));
+            }
+            AccessView::allowed(&grant)
+        }
+        Err(gate::Denied::Revoked) => {
+            gate::clear(&dir);
+            if let Some(state) = app.try_state::<Access>() {
+                state.set(None);
+            }
+            AccessView::denied(&gate::Denied::Revoked, false)
+        }
+        Err(other) => {
+            if let Some(state) = app.try_state::<Access>() {
+                state.set(None);
+            }
+            AccessView::denied(&other, true)
+        }
+    }
+}
+
+/// Whether the panel may open, and what to say when it may not.
+///
+/// Hits the server, because a cached verdict is exactly the thing a revoke is
+/// meant to overturn.
+#[tauri::command]
+pub fn access_status(app: AppHandle) -> AccessView {
+    refresh_access(&app)
+}
+
+/// The last verdict, without asking the server again.
+///
+/// Used by the panel after a route change to redraw the quota line without a
+/// request of its own. `None` before the first check of the run.
+#[tauri::command]
+pub fn access_cached(app: AppHandle) -> Option<AccessView> {
+    app.try_state::<Access>()
+        .and_then(|state| state.get())
+        .map(|grant| AccessView::allowed(&grant))
+}
+
+/// Sign in with a code and a password. On success the token is written to
+/// `session.json` and the machine binding to `gate.json`.
+#[tauri::command]
+pub fn access_sign_in(app: AppHandle, code: String, password: String) -> Result<AccessView, String> {
+    let code = code.trim().to_string();
+    if code.is_empty() || password.is_empty() {
+        return Err("Enter both the code and the password.".into());
+    }
+
+    let device = format!("{} {}", std::env::consts::OS, gate::machine_id());
+    let base = api_base(&app);
+    let session = off_thread(move || gate::sign_in(&base, &code, &password, &device))?;
+
+    let dir = assist::config_dir(&app);
+    gate::bind(&dir, &session.code)?;
+    gate::save(&dir, &session)?;
+
+    Ok(refresh_access(&app))
+}
+
+/// Forget this install locally. The server-side session stays until it expires
+/// or the administrator drops it, which is why `access_sign_in` is the only way
+/// back in.
+#[tauri::command]
+pub fn access_sign_out(app: AppHandle) -> AccessView {
+    let dir = assist::config_dir(&app);
+    gate::clear(&dir);
+    if let Some(state) = app.try_state::<Access>() {
+        state.set(None);
+    }
+    AccessView::denied(&gate::Denied::NoSession, false)
 }
 
 /// Tray icon with the actions that must stay reachable while the panel is

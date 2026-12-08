@@ -1,5 +1,8 @@
 import './style.css'
 import {
+  accessSignIn,
+  accessSignOut,
+  accessStatus,
   armTyper,
   cancelTyper,
   captureAndAsk,
@@ -20,6 +23,7 @@ import {
   runningInTauri,
   startDrag,
   resizePanel,
+  type AccessView,
   type AssistEvent
 } from './tauri'
 
@@ -44,11 +48,20 @@ const stageCount = $<HTMLElement>('stage-count')
 const stageClear = $<HTMLButtonElement>('stage-clear')
 const addButton = $<HTMLButtonElement>('add')
 const hideButton = $<HTMLButtonElement>('hide')
+const signoutButton = $<HTMLButtonElement>('signout-button')
 const shortcutsButton = $<HTMLButtonElement>('shortcuts-button')
 const answerView = $<HTMLElement>('view-answer')
 const shortcutsView = $<HTMLElement>('view-shortcuts')
 const keysList = $<HTMLElement>('keys')
 const toastEl = $<HTMLElement>('toast')
+
+const loginView = $<HTMLElement>('view-login')
+const loginHint = $<HTMLElement>('login-hint')
+const loginCode = $<HTMLInputElement>('login-code')
+const loginPass = $<HTMLInputElement>('login-pass')
+const loginGo = $<HTMLButtonElement>('login-go')
+const loginError = $<HTMLElement>('login-error')
+const loginQuota = $<HTMLElement>('login-quota')
 
 // ---------------------------------------------------------------------------
 // The key table shown by Alt+H
@@ -264,15 +277,17 @@ function handleAssist(event: AssistEvent): void {
  * `.env`, which is edited by hand, so there is nothing for a form to write and
  * no way for the panel to show a value that differs from what a request uses.
  */
-type View = 'answer' | 'shortcuts'
+type View = 'answer' | 'shortcuts' | 'login'
 
 function showView(which: View): void {
   answerView.classList.toggle('hidden', which !== 'answer')
   shortcutsView.classList.toggle('hidden', which !== 'shortcuts')
+  loginView.classList.toggle('hidden', which !== 'login')
   shortcutsButton.classList.toggle('active', which === 'shortcuts')
 }
 
 function currentView(): View {
+  if (!loginView.classList.contains('hidden')) return 'login'
   if (!shortcutsView.classList.contains('hidden')) return 'shortcuts'
   return 'answer'
 }
@@ -441,8 +456,121 @@ async function stopTyper(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Access
+// ---------------------------------------------------------------------------
+
+/**
+ * Apply the server's verdict to the UI.
+ *
+ * The whole panel is gated on this, not just the ask button: an install with no
+ * grant should not be able to stage screenshots either, because every one of
+ * them would be captured and then refused at the network call.
+ */
+function applyAccess(view: AccessView): void {
+  if (!view.allowed) {
+    showView('login')
+    loginHint.textContent = view.signed_in
+      ? 'Signed in, but there is nothing left to use today.'
+      : 'Enter the code and password you were given.'
+    loginError.textContent = view.message
+    loginCode.disabled = false
+    loginPass.disabled = false
+    loginGo.disabled = false
+    // The quota line only makes sense for someone who is signed in but out of
+    // budget; a revoked install gets the plain message instead.
+    loginQuota.textContent =
+      view.signed_in && view.token_limit > 0
+        ? `Today: ${view.used_today.toLocaleString()} of ${view.token_limit.toLocaleString()} tokens used.`
+        : ''
+    askButton.disabled = true
+    return
+  }
+
+  showView('answer')
+  askButton.disabled = false
+  loginError.textContent = ''
+  loginQuota.textContent = ''
+  setState(`${view.remaining_tokens.toLocaleString()} tokens left today`, 'idle')
+}
+
+async function refreshAccess(): Promise<AccessView> {
+  const view = await accessStatus()
+  applyAccess(view)
+  return view
+}
+
+async function signIn(): Promise<void> {
+  const code = loginCode.value.trim()
+  const password = loginPass.value
+  if (!code || !password) {
+    loginError.textContent = 'Enter both the code and the password.'
+    return
+  }
+
+  loginError.textContent = ''
+  loginGo.disabled = true
+  loginCode.disabled = true
+  loginPass.disabled = true
+  setState('Checking...')
+
+  try {
+    const view = await accessSignIn(code, password)
+    loginPass.value = ''
+    applyAccess(view)
+    if (!view.allowed) {
+      loginError.textContent = view.message
+      return
+    }
+    toast(`Signed in as ${view.display_name || view.code}`)
+    void refreshStaged()
+  } catch (error) {
+    loginError.textContent = String(error)
+  } finally {
+    loginGo.disabled = false
+    loginCode.disabled = false
+    loginPass.disabled = false
+  }
+}
+
+signoutButton.addEventListener('click', () => void signOut())
+
+async function signOut(): Promise<void> {
+  try {
+    const view = await accessSignOut()
+    loginCode.value = ''
+    loginPass.value = ''
+    applyAccess(view)
+    toast('Signed out of this install')
+  } catch (error) {
+    toast(String(error), 'error')
+  }
+}
+
+loginGo.addEventListener('click', () => void signIn())
+loginPass.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') void signIn()
+})
+loginCode.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') loginPass.focus()
+})
+// Codes are eight digits; keeping the field numeric avoids a stray letter that
+// would fail as "wrong code" with no hint why.
+loginCode.addEventListener('input', () => {
+  loginCode.value = loginCode.value.replace(/[^0-9]/g, '').slice(0, 8)
+})
+
 async function boot(): Promise<void> {
   renderShortcuts()
+
+  // Access comes first: nothing else on the panel is meaningful without it, and
+  // a revoked install should see the reason before it sees a button.
+  try {
+    await refreshAccess()
+  } catch (error) {
+    loginError.textContent = String(error)
+    showView('login')
+  }
 
   const status = await protectionStatus()
   // The protection state is no longer a badge on screen; it is a tooltip on

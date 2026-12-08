@@ -55,40 +55,38 @@ tokens each, well inside what this app sends (one downscaled JPEG).
 
 ---
 
-## API keys: put them in `.env`
+## Signing in
 
-There is one place a key can go: a `.env` file. Copy the template, paste your
-key, done:
+On first launch the panel shows a **code** and **password** card. Enter the pair
+you were given and it stays signed in; press the power button in the panel
+header to sign this install out.
+
+What you were given:
+
+| | |
+| --- | --- |
+| Code | eight digits, e.g. `54805760` |
+| Password | 14 characters, no `0/o/1/i/l` so it survives being read out |
+
+There is no key to install and no `.env` to fill in. Everyone shares one
+server-side key; the code is how usage is counted and how access is withdrawn.
+
+### If you are the one running it
+
+`GHOST_API_BASE` in `.env` points a development build at a different server. A
+release build bakes the endpoint in instead (see
+[On reverse engineering](#on-reverse-engineering)), so people you send the exe
+to have nothing to configure.
 
 ```bash
 cp .env.example .env
 # then edit .env:
-#   GROQ_API_KEY=gsk_your_key_here
+#   GHOST_API_BASE=https://your-project.supabase.co/functions/v1/skincare
 ```
 
-`GHOST_PROVIDER` picks the provider (`groq` by default); switching to Gemini is
-`GHOST_PROVIDER=gemini` plus a `GEMINI_API_KEY`. Nothing else changes.
-
-Where the app looks, first hit wins:
-
-| Path | When |
-| --- | --- |
-| `<install dir>/contents/.env` | Bundled layout (what the installer produces) |
-| `<dir of the executable>/.env` | Portable / unpacked builds |
-| `./.env` | `npm run dev` from the repo root |
-| `<app config dir>/.env` | Always works, regardless of working directory |
-
-On Windows the config dir is `%APPDATA%\app.ghostpanel.desktop`; on Linux
-`~/.config/app.ghostpanel.desktop`; on macOS
-`~/Library/Application Support/app.ghostpanel.desktop`. The file is re-read on
-every request, so editing it is enough to pick up a new key — no restart, and no
-"reload" button to forget to press.
-
-`.env` is git-ignored; `.env.example` is the tracked template and holds
-placeholders only. The key value never crosses into the webview, and there is no
-settings dialog to paste one into: `.env` is the only place a key can come from.
-
----
+`GHOST_PROVIDER` still picks the provider for a self-hosted build
+(`groq` by default, or `gemini` with a `GEMINI_API_KEY`). That path is for
+development; the shared deployment uses Groq server-side.
 
 ## Does the invisibility actually work?
 
@@ -377,74 +375,100 @@ actually use.
 
 ---
 
+## Access: codes, not keys
+
+The app no longer needs a provider key on the recipient's machine. There is one
+key, on the server, and each person gets an **8-digit code and a password**.
+
+```
+you                         server                      their exe
+ │                            │                            │
+ ├─ issue code 12345678 ─────►│                            │
+ │      + password khvqrme7   │                            │
+ │                            │◄── sign in (code + pass) ──┤
+ │                            ├── session token ──────────►│
+ │                            │◄── chat (session token) ───┤
+ │                            ├── counts tokens per code   │
+ │                            │                            │
+ ├─ revoke ──────────────────►│                            │
+ │                            │   next request: refused    │
+```
+
+The code is the lookup key, the password is what makes it a secret. Neither is
+stored in the clear: the password is a PBKDF2 hash, the session is a SHA-256 of
+a random token. A database dump hands nobody a working credential.
+
+### What the dashboard does
+
+`https://auwcmcfsdacwallwmgfk.supabase.co/functions/v1/skincare`
+
+Sign in with the administrator code and password. Then, per person:
+
+| Control | Effect |
+| --- | --- |
+| **Generate** | new 8-digit code + password, shown once |
+| **Daily tokens / requests** | how much that code may use each day |
+| **Save** | apply the limits immediately |
+| **Revoke** | drop every live session *and* refuse new sign-ins |
+| **Allow** | restore access |
+| **New password** | same code, new password; all sessions dropped |
+| **Sign out** | drop sessions only, keep the code usable |
+| **Usage** | per-code daily totals, 7/30/90 days |
+
+Revoking is checked on **every request**, not just at launch, so it lands within
+one use. The app also keeps the token in `session.json` and clears it the moment
+the server says 401/403.
+
+### Where the code lives
+
+`%APPDATA%\com.ghost.panel\session.json` (Windows) holds the session token, and
+`gate.json` holds a hash of the code plus this machine's fingerprint. A copied
+config directory on a second machine is refused — see `src-tauri/src/gate.rs`.
+
 ## On reverse engineering
 
-You cannot make a desktop binary that cannot be reverse engineered. The question
-is what is left to find, and this project optimises for the thing that actually
-matters: **there is nothing in the binary worth extracting.**
+You cannot make a desktop binary that cannot be reverse engineered. Anyone who
+says otherwise is selling a packer. The question is what is left to find, and
+this project optimises for it: **there is nothing in the binary worth
+extracting**, because the thing that used to be worth extracting is not there.
 
 | Asset | Where it lives | In the shipped exe? |
 | --- | --- | --- |
-| API key | `.env` at runtime, held in memory per request | **No** |
-| Provider key names, prompts, endpoints | strings in the code | Yes — and they are not secrets |
+| Provider key | server side, never sent to a client | **No** |
+| Session token | `session.json`, issued per install | No — and it is revocable |
+| Endpoint | compiled in (`build.rs`) | Yes — a URL is not a secret |
 | Screenshots and answers | memory only, never written | **No** |
 
-The key is the only valuable thing, and it is deliberately not compiled in. If
-someone disassembles `GhostPanel.exe` they learn that it calls Groq's API and
-which prompt it uses — information the README already tells them.
+What *is* done, because it is real:
 
-What *is* done, because it is free and real:
-
-- `[profile.release]` sets `strip = "symbols"`, `lto = true` and
-  `panic = "abort"`. This removes function names, debug info and panic source
-  paths from the binary — typically a third of the size. It raises the cost of
-  casual inspection.
-- No secrets in the frontend bundle either. The bundle is 9.8 kB and contains no
-  key, no API host and no setting it could leak; the webview never receives one.
+- **`[profile.release]`** sets `strip = "symbols"`, `lto = true`,
+  `codegen-units = 1`, `panic = "abort"`. Function names, debug info and panic
+  source paths are gone; typically a third of the size.
+- **The endpoint is baked in** by `build.rs` from `GHOST_API_BASE`, so a build
+  handed to somebody else already points at the right server and cannot be
+  redirected by editing a file next to it. `option_env!` means a build without
+  that variable still works.
+- **The frontend bundle holds no secret.** It never receives a token it could
+  leak; the native side owns the session.
+- **Revocation is server-side.** Even a fully disassembled and patched client
+  gets no key, because there is no key in it to patch out. Cutting off the
+  account cuts off the access.
 
 What is **not** done, and why:
 
-- **Obfuscation is not obfuscation on a compiled binary.** Tools that promise to
-  "protect" a Rust exe mostly rename symbols and add a packer. Any of them can
-  be undone by someone with a debugger and an afternoon, and packers are a
-  reliable way to get flagged by antivirus — you would trade a small increase in
-  effort for a large increase in suspicion.
-- **If you ever need real protection, it is server-side.** Run the API key behind
-  your own endpoint and ship the app with no key at all. That is the only design
-  where extracting the binary gains an attacker nothing, and it is why this
-  section is short: the architecture already made the question mostly moot.
+- **Obfuscators and packers.** They rename symbols and wrap the binary, are
+  undone by a debugger and an afternoon, and reliably get flagged by antivirus.
+  You would trade a small increase in effort for a large increase in suspicion.
+- **Anti-debugging tricks** (`IsDebuggerPresent`, `ptrace` checks, VM
+  detection). They are a handful of lines to bypass and a permanent source of
+  false positives on machines that legitimately run analysis tools.
+- **Encrypting strings in the binary.** The decryptor ships in the same file.
+  It is a step for an attacker, not a barrier.
 
-### If you were planning to bake the key in at build time
-
-Don't — and it is worth being precise about why, because the instinct ("compile
-it in so it can't be read") produces the opposite of the intended result.
-
-| Approach | What an attacker needs | Verdict at build time |
-| --- | --- | --- |
-| `.env` beside the exe (today) | the file, which is not in the exe | **safest** — exe is harmless to share |
-| `env!` / `option_env!` / `include_str!` / `build.rs` | `strings GhostPanel.exe \| findstr gsk_` | seconds; strip does not touch it |
-| XOR / base64 / "encrypted" literal | the same, plus reading the 20-line decoder | an hour |
-| Your own proxy server | an account on your proxy | **the only real option** |
-
-The first row is the important one. `strip = "symbols"` removes *symbol names*,
-not *data* — a key compiled in with `include_str!` lands in `.rdata` as a plain
-literal and `strings` finds it in about as long as it takes to type the command.
-XOR'ing it first doesn't help: the decryptor is in the same binary, so the
-"decryption" is a step for the attacker, not a barrier. There is no version of
-this that survives contact with a debugger.
-
-Compare the two failure modes. With the key compiled in, **you cannot share the
-exe with anyone** — one friend, one download link, one USB stick, and your key is
-burnt and possibly rate-limited or billed. With `.env`, the exe is harmless and
-whoever runs it supplies their own key. Baking it in doesn't protect the key from
-the attacker; it hands the attacker a reason to go looking.
-
-The honest ranking for a real release is: BYOK (what it does now) → proxy →
-baked-in. If you later want to distribute this to people who will not go get
-their own key, build the proxy: the app then talks to your endpoint, and what is
-in the binary is an endpoint URL plus, at worst, a token you can rotate, rate
-limit and revoke per user. That is a key you can *defend*; a baked-in secret is
-one you can only *hope* nobody runs `strings` on.
+The honest statement is this: a determined person can patch the client. What
+they cannot patch is the server, and that is where the key, the quota and the
+revocation now live. You are not protecting a secret from them — you are keeping
+one from ever reaching them.
 
 ## Compatibility
 

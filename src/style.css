@@ -367,6 +367,76 @@ kbd {
   border-radius: 4px;
 }
 
+
+/* ---------------------------------------------------------------------------
+   Sign-in view
+
+   The panel is 3x3 inches and near-white by instruction, so this stays one
+   screen: a hint, a code field, a password, a button. Nothing scrolls.
+   --------------------------------------------------------------------------- */
+
+.login-hint {
+  margin: 10px 2px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+
+.login-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 7px;
+}
+
+.login-code,
+.login-pass {
+  min-width: 0;
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--text);
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  outline: none;
+}
+
+.login-code {
+  width: 100%;
+  font-family: ui-monospace, monospace;
+  font-size: 15px;
+  letter-spacing: 0.16em;
+  text-align: center;
+}
+
+.login-pass {
+  flex: 1;
+}
+
+.login-code:focus,
+.login-pass:focus {
+  border-color: var(--line-strong);
+}
+
+.login-code:disabled,
+.login-pass:disabled {
+  opacity: 0.55;
+}
+
+.login-error {
+  min-height: 15px;
+  margin: 2px 2px 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--danger);
+}
+
+.login-quota {
+  margin: 2px 2px 0;
+  font-size: 10.5px;
+  color: var(--text-faint);
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
