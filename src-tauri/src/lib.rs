@@ -411,7 +411,7 @@ fn dispatch(app: &AppHandle, action: &str) {
             // Both halves: the armed answer, and any listener still waiting for
             // the keypress that would have started typing it.
             hook::stop();
-            if let Some(typer) = app.try_state::<typer::Typer>() {
+            if let Some(typer) = app.try_state::<std::sync::Arc<typer::Typer>>() {
                 typer.cancel();
                 assist::notify(app, "Typing cancelled.", false);
             }
@@ -441,7 +441,7 @@ fn dispatch(app: &AppHandle, action: &str) {
         }
         // One key toggles, so a pause is never a one-way door.
         "pause-type" => {
-            if let Some(typer) = app.try_state::<typer::Typer>() {
+            if let Some(typer) = app.try_state::<std::sync::Arc<typer::Typer>>() {
                 let paused = if typer.is_paused() {
                     typer.resume()
                 } else {
@@ -476,7 +476,7 @@ fn toggle_panel(app: &AppHandle) {
         // be invisible until some later keypress typed a stale answer into
         // whatever had focus, which is the failure this coupling prevents.
         hook::stop();
-        if let Some(typer) = app.try_state::<typer::Typer>() {
+        if let Some(typer) = app.try_state::<std::sync::Arc<typer::Typer>>() {
             if typer.cancel() {
                 assist::notify(app, "Dismissed; typing disarmed.", false);
             }
@@ -571,62 +571,43 @@ fn stealth_status(app: AppHandle) -> StealthStatus {
     let (stored, _) = assist::load_settings(app);
     StealthStatus {
         window_hidden: cfg!(windows) && stored.hide_window && hide_is_hidden(),
-        // True only while Alt+K is waiting for its keypress. This is a live
-        // reading, not a setting: the hook exists for those eight seconds and
-        // not otherwise.
+        // True only while an Alt+K session is running. A live reading, not a
+        // setting: the hook exists for the length of that session and not at
+        // any other moment.
         any_key_armed: hook::is_active(),
         note: stealth_note(),
     }
 }
 
-/// Fire the armed answer on a background thread.
+/// `Alt+K`: arm a session where each keypress types one character.
 ///
-/// Shared by both typing paths so there is one place that reports what
-/// happened. The 350 ms pause lets the user's focus change land before the
-/// first synthesized keystroke arrives.
-pub(crate) fn type_last_answer(app: &AppHandle) {
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
-        let typer = match app_handle.try_state::<typer::Typer>() {
-            Some(t) => t,
-            None => return,
-        };
-        std::thread::sleep(std::time::Duration::from_millis(350));
-        match typer.trigger() {
-            Ok(Some(text)) => {
-                let chars = text.chars().count();
-                assist::notify(&app_handle, &format!("Typed {chars} characters."), false);
-            }
-            Ok(None) => {}
-            Err(err) => assist::notify(&app_handle, &err, true),
-        }
-    });
-}
-
-/// `Alt+K`: arm, then type on the next keypress anywhere.
+/// Nothing is typed yet, and nothing will be typed until the user presses a
+/// key in the target window. Each press after this is replaced by the next
+/// character of the answer, so the user sets the pace and the answer is the
+/// text.
 ///
-/// The key that starts typing is not a hotkey. It is the user's own keystroke
-/// in their own target window, observed once by `hook` and never stored. A
-/// registered shortcut cannot see that, which is why the hook exists at all.
+/// The keypresses are not hotkeys — they are the user's ordinary typing in
+/// their own window, which no registered shortcut can observe. That is what
+/// `hook` exists for, and why it is only installed between here and the end of
+/// the session.
 fn arm_any_key(app: &AppHandle) {
-    let Some(typer) = app.try_state::<typer::Typer>() else {
-        return;
-    };
-
     if !hook::available() {
         assist::notify(
             app,
-            "Pressing any key to type needs Windows. The Type button works everywhere.",
+            "Typing per keypress needs Windows. Copy the answer instead.",
             true,
         );
         return;
     }
 
-    // Pressing the key again while armed disarms, so the shortcut is never a
-    // one-way door the user has to wait eight seconds to escape.
+    // Pressing the shortcut again while a session runs is the cancel, so it is
+    // never a one-way door the user has to wait out.
     if hook::is_active() {
         hook::stop();
-        assist::notify(app, "Cancelled.", false);
+        if let Some(typer) = app.try_state::<std::sync::Arc<typer::Typer>>() {
+            typer.cancel();
+        }
+        assist::notify(app, "Typing cancelled.", false);
         return;
     }
 
@@ -638,6 +619,10 @@ fn arm_any_key(app: &AppHandle) {
         return;
     }
 
+    let Some(typer) = app.try_state::<std::sync::Arc<typer::Typer>>() else {
+        return;
+    };
+
     let chars = match typer.arm(state.get()) {
         Ok(chars) => chars,
         Err(err) => {
@@ -648,31 +633,18 @@ fn arm_any_key(app: &AppHandle) {
 
     assist::notify(
         app,
-        &format!("Armed: {chars} characters. Press any key to type. Ctrl+Shift+X cancels."),
+        &format!(
+            "Armed: {chars} characters. Each key you press types one — click into the target window first. \
+             Ctrl+Shift+X cancels."
+        ),
         false,
     );
 
-    // The wait blocks on a message loop, so it cannot run on the event loop
-    // thread that delivers the hotkey.
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
-        match hook::wait_for_keypress() {
-            hook::ArmOutcome::Triggered => type_last_answer(&app_handle),
-            hook::ArmOutcome::Abandoned(message) => {
-                // Disarm: an armed typer with no listener would sit there and
-                // type on whatever happened to fire it later.
-                if let Some(typer) = app_handle.try_state::<typer::Typer>() {
-                    typer.cancel();
-                }
-                // "Cancelled." after Ctrl+Shift+X would repeat what that key
-                // already said, so only report the cases the user did not just
-                // trigger themselves.
-                if message != "Cancelled." {
-                    assist::notify(&app_handle, &message, true);
-                }
-            }
-        }
-    });
+    // The session blocks on a message loop, so it cannot run on the event loop
+    // thread that delivered the hotkey.
+    let shared = std::sync::Arc::clone(&typer);
+    drop(typer);
+    std::thread::spawn(move || hook::run_session(shared));
 }
 
 /// Register every shortcut, replacing whatever was registered before.
@@ -832,7 +804,7 @@ pub fn run() {
         // The last answer, for the auto-typer.
         .manage(assist::LastAnswer::default())
         .manage(assist::ActiveMode::default())
-        .manage(typer::Typer::default())
+        .manage(std::sync::Arc::new(typer::Typer::default()))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -847,6 +819,10 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let handle: AppHandle = app.handle().clone();
+
+            // The hook's callback is a C function pointer and cannot close over
+            // a handle, so the one global it needs is recorded here once.
+            assist::remember_app(&handle);
 
             // Where the session lives, and the last thing the server said about
             // this install. Registered before anything can ask for it.
@@ -1213,13 +1189,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "ask" => assist::run(app.clone(), String::new()),
             "toggle" => toggle_protection(app),
             "cancel-type" => {
-                if let Some(typer) = app.try_state::<typer::Typer>() {
+                if let Some(typer) = app.try_state::<std::sync::Arc<typer::Typer>>() {
                     typer.cancel();
                     assist::notify(app, "Typing cancelled.", false);
                 }
             }
             "pause-type" => {
-                if let Some(typer) = app.try_state::<typer::Typer>() {
+                if let Some(typer) = app.try_state::<std::sync::Arc<typer::Typer>>() {
                     let paused = if typer.is_paused() {
                         typer.resume()
                     } else {

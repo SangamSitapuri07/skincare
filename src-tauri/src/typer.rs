@@ -1,27 +1,33 @@
-//! Types the AI answer into whatever window has focus.
+//! Types the AI answer one character at a time, as the user presses keys.
 //!
-//! The trade-off is deliberate and documented in the README: this synthesises
-//! real keystrokes, so it can only work into a window that is not itself using
-//! `SendInput`-level filtering. There is no "paste" API that reaches arbitrary
-//! apps, so this is the only mechanism that does.
+//! The user drives the pacing: every keypress they make in the target window
+//! puts the *next* character of the answer into it. Nothing is typed on its
+//! own, and nothing is typed faster than the user presses.
 //!
-//! Two things here exist because the naive version is wrong:
+//! ## Why the keypress is replaced rather than added to
 //!
-//! 1. **Line by line.** enigo's Windows `text()` returns immediately on `\n`
-//!    (and on `\t`), so handing it a multi-line answer types the first line and
-//!    silently drops the rest. Each line is sent separately and the newline is
-//!    a real `Return` press.
-//! 2. **A kill switch.** Once typing starts there is no way for the user to
-//!    stop it except waiting. Armed typing listens for one more keypress before
-//!    it begins, and that same key also cancels the run, so a misfire costs one
-//!    keystroke instead of 5,000 characters into the wrong window.
+//! If the user's own key reached the window as well, every character would
+//! appear twice — their `q` followed by the answer's next letter. So the hook
+//! that sees the press also swallows it, and the character that lands is the
+//! answer's. That is the whole mechanism: the user supplies the rhythm, this
+//! module supplies the text.
+//!
+//! ## What it still refuses to do
+//!
+//! Control characters other than newline and tab are stripped: a stray `ESC`
+//! from a model answer must never reach a terminal. A trailing newline is
+//! dropped, because it would submit the message on the user's behalf.
+//!
+//! ## The ceiling
+//!
+//! 20,000 characters. Long enough for any real answer, short enough that a
+//! session left running cannot dribble a novel into the wrong window.
 
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-/// Longest answer that will be typed. An accidental trigger into the wrong
-/// window is annoying at 200 characters and destructive at 20,000.
+/// Longest answer that will be typed at all.
 pub const MAX_CHARS: usize = 20_000;
 
 /// Delay between characters on Linux/macOS. Windows uses `SendInput`, which is
@@ -29,110 +35,148 @@ pub const MAX_CHARS: usize = 20_000;
 const LINUX_DELAY_MS: u32 = 9;
 const MAC_DELAY_MS: u32 = 2;
 
-/// Set while a typing run is in progress, so pressing the hotkey again cancels.
+/// Set while a session is active, so the stop keys can interrupt an injection.
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
-/// Set while typing is paused. The worker thread parks between characters
-/// instead of tearing down, so resuming continues where it stopped rather than
-/// re-typing the beginning into whatever window now has focus.
+/// Set while the session is paused. Queued keypresses are dropped rather than
+/// buffered: coming back from a pause into a burst of pent-up characters is
+/// worse than losing them.
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
-/// The text waiting to be typed, and whether we are waiting for the trigger key.
+/// The answer being typed, and how far through it we are.
+struct Session {
+    chars: Vec<char>,
+    at: usize,
+}
+
+impl Session {
+    fn exhausted(&self) -> bool {
+        self.at >= self.chars.len()
+    }
+}
+
+/// The text waiting to be typed, one character per keypress.
 #[derive(Default)]
 pub struct Typer {
-    pending: Mutex<Option<String>>,
-    armed: AtomicBool,
+    session: Mutex<Option<Session>>,
+    active: AtomicBool,
 }
 
 impl Typer {
-    /// Hand the answer to the typer and wait.
+    /// Hand the answer to the typer and wait for the user's first keypress.
     ///
-    /// Returns the text so the caller can report how much is queued, but the
-    /// text is *not* typed yet: the user wanted one keypress of confirmation.
+    /// Returns the character count so the caller can say how much is queued.
+    /// Nothing is typed by this call.
     pub fn arm(&self, text: String) -> Result<usize, String> {
         let text = clean(&text);
         if text.trim().is_empty() {
             return Err("There is nothing to type yet.".to_string());
         }
-        if text.chars().count() > MAX_CHARS {
+        // Trimmed *after* cleaning so a trailing newline cannot be smuggled in
+        // by the control-character filter that just ran.
+        let text = text.strip_suffix('\n').unwrap_or(&text).to_string();
+        if text.trim().is_empty() {
+            return Err("There is nothing to type yet.".to_string());
+        }
+
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() > MAX_CHARS {
             return Err(format!(
                 "That answer is longer than {} characters; refusing to type it. Copy it instead.",
                 MAX_CHARS
             ));
         }
 
-        let n = text.chars().count();
-        if let Ok(mut slot) = self.pending.lock() {
-            *slot = Some(text);
+        let total = chars.len();
+        if let Ok(mut slot) = self.session.lock() {
+            *slot = Some(Session { chars, at: 0 });
         }
-        self.armed.store(true, Ordering::SeqCst);
-        Ok(n)
+        self.active.store(true, Ordering::SeqCst);
+        CANCEL.store(false, Ordering::SeqCst);
+        PAUSED.store(false, Ordering::SeqCst);
+        Ok(total)
     }
 
-    /// True while waiting for the trigger key.
+    /// True while a session is waiting for keypresses or still typing.
     pub fn is_armed(&self) -> bool {
-        self.armed.load(Ordering::SeqCst)
+        self.active.load(Ordering::SeqCst)
     }
 
-    /// Cancel a pending run, or stop one that is in progress.
+    /// True while the session is parked.
+    pub fn is_paused(&self) -> bool {
+        PAUSED.load(Ordering::SeqCst)
+    }
+
+    /// Cancel a session, waiting or in progress.
     ///
     /// Returns true if there was something to cancel, so the caller can decide
-    /// whether to show a message or just get out of the way.
+    /// whether to say anything.
     pub fn cancel(&self) -> bool {
-        let had_something = self.armed.swap(false, Ordering::SeqCst);
+        let had_something = self.active.swap(false, Ordering::SeqCst);
         if had_something {
             CANCEL.store(true, Ordering::SeqCst);
         }
-        // A cancel has to beat a pause, or the worker stays parked forever.
+        // Cancel has to beat a pause, or the worker stays parked forever.
         PAUSED.store(false, Ordering::SeqCst);
-        if let Ok(mut slot) = self.pending.lock() {
+        if let Ok(mut slot) = self.session.lock() {
             *slot = None;
         }
         had_something
     }
 
-    /// Pause a run that is in progress. Returns the new paused state.
-    ///
-    /// Typing stops at the next character boundary and stays stopped; the
-    /// already-typed text is left alone, because backspacing it would be a
-    /// destructive guess about what the user wanted.
+    /// Park the session. Returns the new paused state.
     pub fn pause(&self) -> bool {
-        PAUSED.store(true, Ordering::SeqCst);
-        true
+        if self.active.load(Ordering::SeqCst) {
+            PAUSED.store(true, Ordering::SeqCst);
+        }
+        PAUSED.load(Ordering::SeqCst)
     }
 
-    /// Undo `pause`. Returns the new paused state.
+    /// Un-park it. Returns the new paused state.
     pub fn resume(&self) -> bool {
         PAUSED.store(false, Ordering::SeqCst);
         false
     }
 
-    /// True while a run is parked.
-    pub fn is_paused(&self) -> bool {
-        PAUSED.load(Ordering::SeqCst)
+    /// The next character to type, or `None` when there is nothing left.
+    ///
+    /// Advances the cursor, so this is the only way the session makes progress.
+    /// Disarms itself on the last character, which is what ends a session
+    /// without the caller having to poll for completion.
+    pub fn next_char(&self) -> Option<char> {
+        if CANCEL.load(Ordering::SeqCst) {
+            return None;
+        }
+
+        let mut guard = self.session.lock().ok()?;
+        let session = guard.as_mut()?;
+
+        if session.exhausted() {
+            self.active.store(false, Ordering::SeqCst);
+            *guard = None;
+            return None;
+        }
+
+        let ch = session.chars[session.at];
+        session.at += 1;
+
+        if session.exhausted() {
+            self.active.store(false, Ordering::SeqCst);
+            *guard = None;
+        }
+
+        Some(ch)
     }
 
-    /// The trigger key was pressed: type what is queued.
-    ///
-    /// Returns `Ok(None)` when nothing was armed, so the caller can distinguish
-    /// "typed this" from "there was nothing to type".
-    pub fn trigger(&self) -> Result<Option<String>, String> {
-        if !self.armed.swap(false, Ordering::SeqCst) {
-            return Ok(None);
+    /// How many characters have been typed of how many in total.
+    pub fn progress(&self) -> (usize, usize) {
+        match self.session.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(session) => (session.at, session.chars.len()),
+                None => (0, 0),
+            },
+            Err(_) => (0, 0),
         }
-        let text = match self.pending.lock() {
-            Ok(mut slot) => slot.take(),
-            Err(_) => None,
-        };
-        let Some(text) = text else {
-            return Ok(None);
-        };
-
-        CANCEL.store(false, Ordering::SeqCst);
-        // A new run must never start parked because a previous one was paused.
-        PAUSED.store(false, Ordering::SeqCst);
-        type_text(&text)?;
-        Ok(Some(text))
     }
 }
 
@@ -147,56 +191,47 @@ fn clean(text: &str) -> String {
         .collect()
 }
 
-/// Split into the units enigo can send. A trailing newline is dropped: it would
-/// submit the message in most chat boxes, and that is the caller's choice to
-/// make, not this module's.
-fn lines(text: &str) -> Vec<&str> {
-    let mut out: Vec<&str> = text.split('\n').collect();
-    if out.last() == Some(&"") {
-        out.pop();
-    }
-    out
+/// Put one character into the focused window.
+///
+/// `enigo::text()` returns early on `\n` and `\t`, and it is given a single
+/// character here so neither can appear — but they are still mapped to real key
+/// presses so a multi-line answer keeps its line breaks.
+pub struct Injector {
+    enigo: Enigo,
 }
 
-fn type_text(text: &str) -> Result<(), String> {
-    let settings = Settings {
-        linux_delay: LINUX_DELAY_MS,
-        mac_delay: MAC_DELAY_MS,
-        ..Settings::default()
-    };
-    let mut enigo =
-        Enigo::new(&settings).map_err(|e| format!("cannot simulate keystrokes here: {e}"))?;
-
-    let segments = lines(text);
-    let count = segments.len();
-    for (i, line) in segments.into_iter().enumerate() {
-        if CANCEL.load(Ordering::SeqCst) {
-            return Err("Typing cancelled.".to_string());
-        }
-        // Park here while paused, re-checking cancel each tick so the stop key
-        // still works from inside a pause instead of looking hung.
-        while PAUSED.load(Ordering::SeqCst) {
-            if CANCEL.load(Ordering::SeqCst) {
-                return Err("Typing cancelled.".to_string());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        // A blank line still needs its newline, or paragraph breaks collapse.
-        if !line.is_empty() {
-            enigo
-                .text(line)
-                .map_err(|e| format!("typing failed: {e}"))?;
-        }
-        // Newline after every line except the last, so the answer is not
-        // submitted on the caller's behalf.
-        if i + 1 < count {
-            enigo
-                .key(Key::Return, Direction::Click)
-                .map_err(|e| format!("typing the newline failed: {e}"))?;
-        }
+impl Injector {
+    pub fn new() -> Result<Self, String> {
+        let settings = Settings {
+            linux_delay: LINUX_DELAY_MS,
+            mac_delay: MAC_DELAY_MS,
+            ..Settings::default()
+        };
+        let enigo = Enigo::new(&settings)
+            .map_err(|e| format!("cannot simulate keystrokes here: {e}"))?;
+        Ok(Self { enigo })
     }
 
-    Ok(())
+    /// Type one unit. Returns an error only for a real injection failure, so a
+    /// single bad character stops the run instead of being silently skipped.
+    pub fn put(&mut self, ch: char) -> Result<(), String> {
+        match ch {
+            '\n' => self
+                .enigo
+                .key(Key::Return, Direction::Click)
+                .map_err(|e| format!("typing a line break failed: {e}")),
+            '\t' => self
+                .enigo
+                .key(Key::Tab, Direction::Click)
+                .map_err(|e| format!("typing a tab failed: {e}")),
+            other => {
+                let mut buffer = [0u8; 4];
+                self.enigo
+                    .text(other.encode_utf8(&mut buffer))
+                    .map_err(|e| format!("typing {other:?} failed: {e}"))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -215,23 +250,19 @@ mod tests {
     }
 
     #[test]
-    fn lines_split_on_newline_and_drop_the_trailing_one() {
-        assert_eq!(lines("one\ntwo"), vec!["one", "two"]);
-        // A trailing newline would submit the message; it is dropped.
-        assert_eq!(lines("one\ntwo\n"), vec!["one", "two"]);
-        assert_eq!(lines("single"), vec!["single"]);
-    }
-
-    #[test]
-    fn blank_lines_survive_so_paragraphs_do_not_collapse() {
-        assert_eq!(lines("a\n\nb"), vec!["a", "", "b"]);
-    }
-
-    #[test]
     fn arming_refuses_an_empty_answer() {
         let typer = Typer::default();
         assert!(typer.arm("   \n ".into()).is_err());
         assert!(!typer.is_armed());
+    }
+
+    /// A trailing newline would submit the message in a chat box, and the user
+    /// never asked for that — it is their call whether to press Enter.
+    #[test]
+    fn arming_drops_a_trailing_newline_but_keeps_inner_ones() {
+        let typer = Typer::default();
+        assert_eq!(typer.arm("one\ntwo\n".into()).unwrap(), 7);
+        assert_eq!(typer.next_char(), Some('o'));
     }
 
     #[test]
@@ -250,30 +281,71 @@ mod tests {
         assert!(typer.is_armed());
     }
 
+    /// The whole feature in one test: one call, one character, in order.
+    #[test]
+    fn each_call_yields_exactly_one_character_in_order() {
+        let typer = Typer::default();
+        typer.arm("hi".into()).unwrap();
+        assert_eq!(typer.next_char(), Some('h'));
+        assert_eq!(typer.next_char(), Some('i'));
+        assert_eq!(typer.next_char(), None, "no text is invented after the end");
+    }
+
+    /// The session ends itself on the last character, so the caller can detect
+    /// completion without polling a separate flag.
+    #[test]
+    fn the_session_disarms_once_the_last_character_is_handed_out() {
+        let typer = Typer::default();
+        typer.arm("a".into()).unwrap();
+        assert!(typer.is_armed());
+        assert_eq!(typer.next_char(), Some('a'));
+        assert!(!typer.is_armed(), "an exhausted session must not stay armed");
+        assert_eq!(typer.next_char(), None);
+    }
+
+    #[test]
+    fn progress_counts_what_was_actually_typed() {
+        let typer = Typer::default();
+        typer.arm("abcd".into()).unwrap();
+        assert_eq!(typer.progress(), (0, 4));
+        typer.next_char();
+        typer.next_char();
+        assert_eq!(typer.progress(), (2, 4));
+    }
+
     #[test]
     fn cancelling_disarms_without_typing() {
         let typer = Typer::default();
         typer.arm("hello".into()).unwrap();
         typer.cancel();
         assert!(!typer.is_armed());
-        // A trigger after cancel must do nothing rather than type the old text.
-        assert!(typer.trigger().unwrap().is_none());
+        // A pull after cancel must yield nothing rather than the old text.
+        assert_eq!(typer.next_char(), None);
     }
 
     #[test]
-    fn triggering_without_arming_is_a_no_op() {
+    fn asking_for_a_character_without_arming_is_a_no_op() {
         let typer = Typer::default();
-        assert!(typer.trigger().unwrap().is_none());
+        assert_eq!(typer.next_char(), None);
     }
 
     #[test]
     fn pause_toggles_and_resume_undoes_it() {
         let typer = Typer::default();
         assert!(!typer.is_paused(), "a fresh typer must not start parked");
+        typer.arm("hello".into()).unwrap();
         assert!(typer.pause());
         assert!(typer.is_paused());
         assert!(!typer.resume());
         assert!(!typer.is_paused());
+    }
+
+    #[test]
+    fn a_new_session_starts_unpaused() {
+        let typer = Typer::default();
+        typer.pause();
+        typer.arm("hello".into()).unwrap();
+        assert!(!typer.is_paused(), "arm must clear a stale pause");
     }
 
     #[test]

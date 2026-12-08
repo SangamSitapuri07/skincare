@@ -646,40 +646,28 @@ pub struct StagedPayload {
 
 /// Arm the typer from the panel's Type button: same path as `Alt+K`.
 ///
-/// The button arms and returns; the keypress is caught by `hook`, and the
-/// answer is typed by whatever it triggers. It does not type on its own - a
-/// button that fired immediately would have to guess the target window, and it
-/// would type into the panel itself.
+/// The button arms and returns. The keypresses are caught by `hook`, which is
+/// what makes one keypress produce one character. Nothing is typed by this
+/// call, and nothing happens without the user pressing keys.
 #[tauri::command]
 pub fn arm_typer(app: AppHandle) -> Result<usize, String> {
     let text = app
         .try_state::<LastAnswer>()
         .map(|c| c.get())
         .unwrap_or_default();
-    if text.trim().is_empty() {
-        return Err("No answer to type yet.".to_string());
-    }
+
     let typer = app
-        .try_state::<crate::typer::Typer>()
+        .try_state::<std::sync::Arc<crate::typer::Typer>>()
         .ok_or("the typer is unavailable")?;
     let chars = typer.arm(text)?;
 
-    // The button has no hotkey press behind it, so the listener has to be
-    // started here too. Same one-shot wait, same deadline, same cancel keys.
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
-        match crate::hook::wait_for_keypress() {
-            crate::hook::ArmOutcome::Triggered => crate::type_last_answer(&app_handle),
-            crate::hook::ArmOutcome::Abandoned(message) => {
-                if let Some(typer) = app_handle.try_state::<crate::typer::Typer>() {
-                    typer.cancel();
-                }
-                if message != "Cancelled." {
-                    notify(&app_handle, &message, true);
-                }
-            }
-        }
-    });
+    // Clone before the state guard goes out of scope: the hook thread outlives
+    // this call, and an `Arc` makes that safe with no lifetime argument. It is
+    // the same object every command sees, so a hotkey cancel reaches the
+    // session the button started.
+    let shared = std::sync::Arc::clone(&typer);
+
+    std::thread::spawn(move || crate::hook::run_session(shared));
 
     Ok(chars)
 }
@@ -687,8 +675,27 @@ pub fn arm_typer(app: AppHandle) -> Result<usize, String> {
 /// Cancel a pending or in-progress typing run.
 #[tauri::command]
 pub fn cancel_typer(app: AppHandle) {
-    if let Some(typer) = app.try_state::<crate::typer::Typer>() {
+    if let Some(typer) = app.try_state::<std::sync::Arc<crate::typer::Typer>>() {
         typer.cancel();
+    }
+}
+
+/// The handle to the running app, for code that has no `AppHandle` parameter.
+///
+/// Exactly one caller needs this: the keyboard hook's callback, which is a
+/// C-style function pointer and cannot close over anything. It is set once in
+/// `setup` and never replaced.
+static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+/// Record the handle so [`notify_global`] can work. Called once at startup.
+pub fn remember_app(app: &AppHandle) {
+    let _ = APP.set(app.clone());
+}
+
+/// [`notify`] without needing a handle. A no-op before startup finishes.
+pub fn notify_global(message: &str, is_error: bool) {
+    if let Some(app) = APP.get() {
+        notify(app, message, is_error);
     }
 }
 

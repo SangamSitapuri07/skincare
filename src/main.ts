@@ -84,7 +84,7 @@ const SHORTCUTS: Array<{ keys: string; what: string }> = [
   { keys: 'Ctrl + Shift + E', what: 'Debug the code on screen' },
   { keys: 'Ctrl + Shift + M', what: 'Stage another screenshot (up to 3)' },
   { keys: 'Alt + C', what: 'Pause / resume typing mid-answer' },
-  { keys: 'Alt + K', what: 'Arm typing — the next key you press types it' },
+  { keys: 'Alt + K', what: 'Arm typing — each key you press types one character' },
   { keys: 'Alt + N', what: 'Hide the panel from taskbar and Alt-Tab' },
   { keys: 'Ctrl + Shift + X', what: 'Stop typing / leave auto-typer' },
   { keys: 'Ctrl + Shift + T', what: 'Start / pause typing' },
@@ -420,8 +420,8 @@ function setArmed(armed: boolean, chars = 0): void {
   // the button says what will happen rather than inviting another click.
   typeButton.textContent = armed ? 'Armed…' : 'Type'
   typeButton.title = armed
-    ? 'Press any key to type (or click Stop)'
-    : 'Type the answer (Alt+K, then any key)'
+    ? 'Press a key for each character (Stop to cancel)'
+    : 'Type the answer one character per keypress (Alt+K)'
   if (armed) setState(`Armed: ${chars} chars`, 'idle')
 }
 
@@ -442,7 +442,7 @@ async function toggleTyper(): Promise<void> {
     }
     const chars = await armTyper()
     setArmed(true, chars)
-    toast('Armed — press any key to type')
+    toast('Armed — each key you press types one character')
   } catch (error) {
     setArmed(false)
     setState(String(error), 'error')

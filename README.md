@@ -252,7 +252,7 @@ same key dismisses it.
 | `Ctrl/Cmd + Shift + D` | Send the last capture to the AI — no second screenshot |
 | `Ctrl/Cmd + Shift + E` | Debug the code on screen: bug, line, corrected snippet |
 | `Ctrl/Cmd + Shift + M` | Stage another screenshot, up to 3, without asking yet |
-| `Ctrl/Cmd + Shift + X` | Cancel a pending or in-progress typing run |
+| `Ctrl/Cmd + Shift + X` | Cancel an armed or in-progress typing session |
 | `Ctrl/Cmd + Shift + T` | Start / pause typing into the question box |
 | `Ctrl/Cmd + Shift + R` | Reset the question box and the answer |
 | `Alt + H` | The shortcut list, in the panel |
@@ -286,62 +286,59 @@ Staging is explicit, not automatic. A normal `Ctrl+Shift+S` does not add to the
 buffer — otherwise every capture during ordinary use would quietly become part
 of your next request.
 
-### Auto-typing the answer
+### Typing the answer, one keypress at a time
 
-There is one typing path: `Alt+K`, and the **Type** button does the same thing.
+Press `Alt+K`, click into the window you want the text in, and then **press a
+key for every character**. Your first keypress types the answer's first
+character, your second types the second, and so on. You set the pace; the
+answer is the text.
 
-#### `Alt+K` — press any key to type
-
-Press `Alt+K`, then press **any key** and the answer types itself.
-
-This is the fast path. You press `Alt+K`, click into the chat box, and press a
-letter — that letter lands in the box as normal, and typing starts behind it.
-You never have to remember a second shortcut, and you do not have to press the
-same combination twice.
-
-It works because of a `WH_KEYBOARD_LL` hook, which is the same API keyloggers
-use — so it is worth being precise about what is and is not happening:
+Nothing is typed on its own. If you press ten keys you get ten characters. If
+you stop, it stops.
 
 | | |
 | --- | --- |
-| **When it exists** | Only between `Alt+K` and the next keypress. Between runs there is no hook installed at all. |
-| **What it reads** | Whether the event is a key-down, whether it was synthesised, and the virtual-key code. Enough to answer one yes/no question. |
-| **What it stores** | Nothing. No key is buffered, logged, or sent anywhere. |
-| **Does it swallow the key** | No. Every event is passed on, so your keystroke reaches your window. |
-| **Modifier keys** | `Ctrl`, `Shift`, `Alt`, `Win` alone do **not** trigger — they are usually the start of a shortcut aimed at the target window. |
-| **Re-arming** | Pressing `Alt+K` again while armed cancels. |
-| **Deadline** | It gives up after 8 seconds and says so. An arm cannot outlive your intent. |
-| **Its own output** | Synthetic keystrokes are tagged by Windows and never re-trigger it. |
+| **What triggers it** | An ordinary keypress in your target window — not a hotkey. |
+| **What your press does** | It is replaced by the next character of the answer. Your own letter does not land. |
+| **What is stored** | Nothing. The hook never reads which key you pressed, so there is no key to log. |
+| **What passes straight through** | `Ctrl`, `Shift`, `Alt`, `Win`, `Esc`, and `F1`–`F24`. Those are yours; it will not steal `Ctrl+S` from your editor or `Esc` from a dialog. |
+| **Where it works** | Only while a session is armed. Between sessions no hook is installed at all. |
+| **How it ends** | The answer runs out, you press `Ctrl+Shift+X` or `Alt+K` again, you dismiss the panel, or two minutes pass with no keypress. |
 
-`Ctrl+Shift+X`, the tray's **Cancel typing**, or dismissing the panel with
-`Alt+/` all cancel an armed wait immediately.
+The **Type** button in the panel does the same thing. Clicking it again cancels.
 
-#### The Type button
+#### Why the keypress is swallowed
 
-The **Type** button in the panel does the same thing as `Alt+K`: it arms, and
-the next key you press anywhere types. Nothing is typed when you click it — a
-button that fired immediately would have to guess the target window, and the
-one it would guess is the panel itself.
+If your own key reached the window as well as the answer's next character, every
+letter would appear twice. So the press is consumed and the replacement is
+typed. Nothing you type is recorded, buffered or sent anywhere — the hook asks
+one question (`is this a key-down the user meant?`), and either swallows it or
+forwards it untouched.
 
-Clicking it again while armed cancels, so the button is never a one-way door.
+#### If you would rather not have a keyboard hook at all
+
+Don't use `Alt+K`. The app installs no hook unless a session is armed, and
+**Copy** puts the answer on the clipboard so you can paste it yourself. That is
+the path with no synthetic input and no observation of any kind.
 
 #### On other platforms
 
 `Alt+K` needs Windows. There is no equivalent elsewhere that can see a keystroke
 aimed at another window, and the app says so rather than showing a shortcut that
-does nothing. The **Type** button is the path on Linux and macOS — it arms the
-same way, and the keypress is caught by the same listener where one exists.
+does nothing. **Copy** is the path everywhere else.
 
 #### Limits
 
 | Limit | Why |
 | --- | --- |
-| It types, it does not paste | Synthetic keystrokes go to whatever window has focus. There is no API that pastes into an arbitrary application, and no keyboard hook can add one. |
-| Newlines are sent as real `Return` presses | enigo's `text()` stops at the first `\n` and drops the rest, so the answer goes line by line. The final line has no trailing `Return`, so the app never submits on your behalf. |
-| Control characters are stripped | A stray `ESC` from a model answer must not reach a terminal. `\n` and `\t` are the only control characters kept. |
-| 20,000 character ceiling | Long enough for any real answer, small enough that a misfire into the wrong window cannot paste a novel into a chat box. |
+| It types, it does not paste | Each character is a synthetic keystroke into the focused window. There is no clipboard API that reaches an arbitrary application. |
+| Newlines are real `Return` presses | A line break in the answer is sent as `Enter`, so multi-line code stays multi-line. A trailing newline is dropped: submitting the message is your call. |
+| Control characters are stripped | A stray `ESC` from a model answer must not reach a terminal. `
+` and `	` are the only control characters kept. |
+| 20,000 character ceiling | Long enough for any real answer. |
+| A pause drops keys | While paused (`Alt+C`), keypresses are discarded rather than queued, so coming back from a pause does not fire a burst of pent-up characters. |
 
-### Leaving auto-typer mode
+### Ending a typing session
 
 Typing is linked to the panel rather than floating free:
 
@@ -351,12 +348,13 @@ Typing is linked to the panel rather than floating free:
 | **Stop** button | Same thing, visible only while armed |
 | **Tray → Cancel typing** | Works while the panel is hidden |
 | `Alt + /` (dismiss the panel) | Disarms the typer and says so |
-| `Alt + K` while armed | Cancels the wait |
+| `Alt + K` while armed | Cancels the session |
 
-That last group is the important part. An arm is a short-lived, visible state:
-the panel shows it, `Alt+K` toggles it off, and it expires on its own. An
-invisible "armed" state that survives until some later keypress would type a
-stale answer into whatever happened to have focus, so every exit cancels.
+That last group is the important part. A session is a short-lived, visible
+state: the panel shows it, `Alt+K` toggles it off, and two minutes without a
+keypress ends it. A session that survived indefinitely would keep replacing
+whatever the user typed, in whatever window they happened to be in, which is
+the failure this coupling prevents.
 
 What it will never type is anything except the model's answer. The text comes
 from `LastAnswer`, which is written in exactly two places (the single-shot and
@@ -370,8 +368,8 @@ focused app **also** receives `Alt+/` — usually harmless, but if an app you us
 has an `Alt+/` binding, you will trigger both. `Ctrl+Shift` combinations have the
 same property. This is a Windows constraint on registered hotkeys, not something
 this app can suppress. `Alt+K` does install a low-level keyboard hook, but only
-for the eight seconds between the press and your next keystroke, and it is a
-listener that passes everything through rather than a filter.
+between arming a session and the end of it, and every key it does not replace is
+forwarded untouched.
 
 ### The panel
 
