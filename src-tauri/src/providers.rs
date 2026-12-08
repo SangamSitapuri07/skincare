@@ -425,13 +425,22 @@ fn groq(
 ///
 /// A blank model means "no opinion", not "the model called null". The field
 /// is omitted entirely in that case so the server's default applies.
+///
+/// The same goes for the display-only placeholder the hosted provider uses
+/// when no model has been chosen: "server default" is a label for the panel,
+/// not a model id, and sending it as one is a 400 from Groq.
 fn body_model(settings: &ProviderSettings) -> Option<String> {
     let model = settings.model.trim();
-    if model.is_empty() {
+    if model.is_empty() || is_placeholder_model(model) {
         None
     } else {
         Some(model.to_string())
     }
+}
+
+/// Labels that mean "whatever the server runs", not a model name.
+fn is_placeholder_model(model: &str) -> bool {
+    model.eq_ignore_ascii_case("server default")
 }
 
 /// Say what a non-JSON reply actually was, in one clause.
@@ -1155,6 +1164,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(body_model(&s), None, "whitespace is not a model name");
+    }
+
+    /// The panel's display label must never reach the wire as a model id.
+    #[test]
+    fn the_server_default_label_is_not_sent_as_a_model() {
+        for label in ["server default", "Server Default", "  SERVER DEFAULT  "] {
+            let s = ProviderSettings {
+                model: label.into(),
+                ..Default::default()
+            };
+            assert_eq!(body_model(&s), None, "{label:?} is a label, not a model");
+        }
     }
 
     #[test]
