@@ -39,60 +39,6 @@ export type AssistEvent = {
   count: number
 }
 
-export type ProviderOption = {
-  id: string
-  label: string
-  defaultModel: string
-  /** `.env` variable that supplies this provider's key. */
-  envKey: string
-  /** Whether that variable is set in a visible `.env` right now. */
-  envHasKey: boolean
-}
-
-/** Where the key in force came from. The key itself never reaches the webview. */
-export type KeySource = 'env' | 'settings' | 'missing'
-
-export type PublicSettings = {
-  provider: string
-  providerLabel: string
-  model: string
-  baseUrl: string
-  systemPrompt: string
-  key: {
-    configured: boolean
-    hint: string
-    source: KeySource | string
-    envVariable: string
-    envFile: string
-  }
-  providers: ProviderOption[]
-  /** Field names (model, baseUrl, systemPrompt, apiKey) that .env overrides. */
-  envOverrides: string[]
-  /** The overriding values from .env, for display next to the stored ones. */
-  envValues: { model: string; baseUrl: string; prompt: string }
-  /** Every path searched for `.env`, in order, so the UI can show where to put it. */
-  envSearchPaths: string[]
-  defaultModel: string
-  settingsPath: string
-  captureHotkey: string
-  askHotkey: string
-  captureTarget: 'display' | 'window'
-  quickQuestion: string
-}
-
-export type SettingsPatch = {
-  provider?: string
-  apiKey?: string
-  clearKey?: boolean
-  model?: string
-  baseUrl?: string
-  systemPrompt?: string
-  captureHotkey?: string
-  askHotkey?: string
-  captureTarget?: 'display' | 'window'
-  quickQuestion?: string
-}
-
 function requireTauri(action: string): never {
   throw new Error(`${action} needs the desktop app; a browser tab cannot read your screen.`)
 }
@@ -229,21 +175,6 @@ export async function copyAnswer(text: string): Promise<void> {
   await invoke('copy_answer', { text })
 }
 
-export async function getSettings(): Promise<PublicSettings | null> {
-  if (!runningInTauri) return null
-  return invoke<PublicSettings>('get_settings')
-}
-
-/** Re-read `.env` without restarting. */
-export async function reloadEnv(): Promise<PublicSettings | null> {
-  if (!isTauri()) return null
-  return invoke<PublicSettings>('reload_env')
-}
-
-export async function saveSettings(patch: SettingsPatch): Promise<PublicSettings> {
-  if (!runningInTauri) requireTauri('Settings')
-  return invoke<PublicSettings>('save_settings', { patch })
-}
 
 export async function listDisplays(): Promise<string[]> {
   if (!runningInTauri) return []

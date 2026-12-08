@@ -57,8 +57,8 @@ tokens each, well inside what this app sends (one downscaled JPEG).
 
 ## API keys: put them in `.env`
 
-The recommended setup is a `.env` file, not the settings dialog. Copy the
-template, paste your key, done:
+There is one place a key can go: a `.env` file. Copy the template, paste your
+key, done:
 
 ```bash
 cp .env.example .env
@@ -80,15 +80,13 @@ Where the app looks, first hit wins:
 
 On Windows the config dir is `%APPDATA%\app.ghostpanel.desktop`; on Linux
 `~/.config/app.ghostpanel.desktop`; on macOS
-`~/Library/Application Support/app.ghostpanel.desktop`. Settings → **Reload .env**
-re-reads the file without a restart, and the panel names the exact file the key
-came from, so you never have to guess which copy is live.
+`~/Library/Application Support/app.ghostpanel.desktop`. The file is re-read on
+every request, so editing it is enough to pick up a new key — no restart, and no
+"reload" button to forget to press.
 
 `.env` is git-ignored; `.env.example` is the tracked template and holds
-placeholders only. The key value never crosses into the webview — the panel sees
-`gsk…abcd` plus a path, nothing more. Keys typed into the settings dialog are
-stored in `settings.json` and are used only when `.env` has no key for the active
-provider.
+placeholders only. The key value never crosses into the webview, and there is no
+settings dialog to paste one into: `.env` is the only place a key can come from.
 
 ---
 
@@ -163,11 +161,11 @@ npm run build   # tauri build — installer in src-tauri/target/release/bundle
 Frontend-only checks (no Rust, no API key, no browser):
 
 ```bash
-npm run check   # typecheck + build + 108 behaviour checks
+npm run check   # typecheck + build + 95 behaviour checks
 ```
 
 Rust unit tests cover the parts that are pure logic — downscaling, prompt
-building, settings merge and key redaction:
+building, `.env` resolution and provider selection:
 
 ```bash
 cd src-tauri && cargo test
@@ -175,8 +173,8 @@ cd src-tauri && cargo test
 
 ### First run
 
-1. Put `GROQ_API_KEY=...` in `.env` (see [API keys](#api-keys-put-them-in-env)),
-   or open **Settings** (top right) and paste a key instead.
+1. Put `GROQ_API_KEY=...` in `.env` (see [API keys](#api-keys-put-them-in-env)).
+   That is the only place the app reads it from.
 2. Press `Ctrl/Cmd+Shift+S` on any screen. Type a question first if you want
    one; press Enter instead of the hotkey to send it.
 3. Read the answer in the panel, or hit **Copy**.
@@ -287,9 +285,13 @@ exactly the mechanism anti-cheat flags, so it is not an option here.
 ### The panel
 
 It is deliberately small (320×320 by default, ~3.3 in) and near-white with no
-accent colour: a text box, an answer, and three buttons. There is no provider
-name, model name or latency readout on screen — that information is in Settings
-where you go to act on it, not in the panel you are trying to read.
+accent colour: a text box, an answer, and a row of buttons. There is no provider
+name, model name or latency readout on screen, and no settings screen behind it —
+the panel has exactly two views, the answer and the `Alt+H` shortcut list.
+
+Setting something up means editing `.env`. That is the point: one documented
+file, no form that can disagree with it, and nothing to click through when
+someone asks how the app is configured.
 
 Only two things are ever coloured: a failed request and a missing key. A state
 you must notice is not the place to prove a point about monochrome.
@@ -306,13 +308,13 @@ src-tauri/src/
   envfile.rs    `.env` parsing, lookup order, which key belongs to which provider
   typer.rs      types the answer into the focused window, line by line
   providers.rs  Groq / Gemini / OpenAI / Anthropic requests and error shaping
-  settings.rs   settings.json, the .env layer over it, key redaction, patch merge
+  settings.rs   resolves .env into what a request uses; remembers hotkeys/question
   panel.rs      panel protection, drag, resize, hide-for-capture, tray helpers
 src/
-  main.ts       panels, views, answer rendering (text only), settings form
+  main.ts       panels, views, answer rendering (text only), no settings form
   tauri.ts      typed command wrappers; browser mode fails honestly
 tests/
-  ui.test.cjs   108 behaviour checks against the built bundle (jsdom)
+  ui.test.cjs   95 behaviour checks against the built bundle (jsdom)
 ```
 
 Details that were deliberate, not incidental:
@@ -323,25 +325,26 @@ Details that were deliberate, not incidental:
 2. **Screenshots are downscaled to a 1568 px long edge and JPEG-encoded at q82.**
    A 4K PNG is ~5 MB per request; this is typically 150–350 KB with no accuracy
    loss for reading text, and the panel shows the exact size uploaded.
-3. **The API key never reaches the webview.** The UI only learns whether a key is
-   configured and its last four characters. `settings.json` is written `0600` on
-   Unix.
+3. **The API key never reaches the webview, and is never stored by the app.**
+   The UI does not ask for it and cannot display it; the key exists only in
+   `.env` and in memory for the duration of a request. `settings.json` no longer
+   has a field for it, so there is nothing to redact.
 4. **A successful protection call is not treated as proof.** Tauri's
    `set_content_protected` returns `Ok` on Linux (where it is a no-op) and on
    macOS 15+ (where ScreenCaptureKit ignores it), so the green state is gated on
    a per-platform capability check instead. Details in
    [docs/screen-capture-protection.md](docs/screen-capture-protection.md).
-5. **The webview has no filesystem, shell or HTTP permission.** Capture, network
-   and settings all live in Rust behind named commands, and model output is
+5. **The webview has no filesystem, shell or HTTP permission.** Capture and
+   network both live in Rust behind named commands, and model output is
    rendered with `textContent`, never HTML.
 6. **Protection is per window, and it is re-armed on focus.** Any dialog added
    later needs its own `set_content_protected(true)` or it will show up in
    recordings while the panel does not.
-7. **`.env` beats the settings dialog, and the UI says so instead of pretending
-   otherwise.** Shadowing a value silently would make the dialog look broken; the
-   form keeps showing what is stored, and a note names the fields in `.env` that
-   will win. Saving therefore cannot quietly bake an env value into
-   `settings.json`.
+7. **There is no settings screen, by design.** It edited six fields, five of
+   which `.env` could silently override — a form that could disagree with the
+   running configuration. Removing it removed that class of bug rather than
+   documenting it. `settings.json` now holds only the last question and the
+   hotkeys, both of which the panel genuinely owns.
 8. **Only the template is bundled, never `.env`.** Shipping `contents/.env` as a
    resource would embed the build machine's real key inside the installer.
 
@@ -363,7 +366,7 @@ or move the panel to the display you mean to share.
 
 The key is read from `.env` and lives in process memory only for as long as a
 request is in flight. It is never written to a log, never rendered in the panel
-(the UI gets `gsk…abcd` and a file path, nothing more) and never committed —
+(the webview has no command that returns it) and never committed —
 `.env` is git-ignored. If your `.env` is readable by other users on the machine,
 the app says so on stderr with the exact `chmod` to run.
 
@@ -396,8 +399,8 @@ What *is* done, because it is free and real:
   `panic = "abort"`. This removes function names, debug info and panic source
   paths from the binary — typically a third of the size. It raises the cost of
   casual inspection.
-- No secrets in the frontend bundle either: the webview receives `gsk…abcd` plus
-  a file path, never the key.
+- No secrets in the frontend bundle either. The bundle is 9.8 kB and contains no
+  key, no API host and no setting it could leak; the webview never receives one.
 
 What is **not** done, and why:
 

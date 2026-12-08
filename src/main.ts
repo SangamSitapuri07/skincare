@@ -8,7 +8,6 @@ import {
   sendStaged,
   stagedCount,
   copyAnswer,
-  getSettings,
   hidePanel,
   onAssist,
   onDimToggle,
@@ -18,15 +17,10 @@ import {
   onShortcutsToggle,
   onTypingToggle,
   protectionStatus,
-  reloadEnv,
   runningInTauri,
-  saveSettings,
   startDrag,
   resizePanel,
-  type AssistEvent,
-  type ProviderOption,
-  type PublicSettings,
-  type SettingsPatch
+  type AssistEvent
 } from './tauri'
 
 const $ = <T extends HTMLElement>(id: string): T => {
@@ -50,28 +44,11 @@ const stageCount = $<HTMLElement>('stage-count')
 const stageClear = $<HTMLButtonElement>('stage-clear')
 const addButton = $<HTMLButtonElement>('add')
 const hideButton = $<HTMLButtonElement>('hide')
-const settingsButton = $<HTMLButtonElement>('settings-button')
 const shortcutsButton = $<HTMLButtonElement>('shortcuts-button')
 const answerView = $<HTMLElement>('view-answer')
-const settingsView = $<HTMLElement>('view-settings')
 const shortcutsView = $<HTMLElement>('view-shortcuts')
 const keysList = $<HTMLElement>('keys')
 const toastEl = $<HTMLElement>('toast')
-
-const providerSelect = $<HTMLSelectElement>('provider')
-const apiKeyInput = $<HTMLInputElement>('api-key')
-const keyHint = $<HTMLElement>('key-hint')
-const envHint = $<HTMLElement>('env-hint')
-const modelInput = $<HTMLInputElement>('model')
-const targetSelect = $<HTMLSelectElement>('target')
-const captureHotkey = $<HTMLInputElement>('capture-hotkey')
-const askHotkey = $<HTMLInputElement>('ask-hotkey')
-const systemPrompt = $<HTMLTextAreaElement>('system-prompt')
-const settingsPath = $<HTMLElement>('settings-path')
-const envPath = $<HTMLElement>('env-path')
-const reloadEnvButton = $<HTMLButtonElement>('reload-env')
-const clearKeyButton = $<HTMLButtonElement>('clear-key')
-const saveSettingsButton = $<HTMLButtonElement>('save-settings')
 
 // ---------------------------------------------------------------------------
 // The key table shown by Alt+H
@@ -119,7 +96,6 @@ function renderShortcuts(): void {
 
 let busy = false
 let lastAnswer = ''
-let clearKeyPending = false
 let typingPaused = false
 /** True once the backend has announced a stage for the current request. */
 let stageSeen = false
@@ -281,21 +257,22 @@ function handleAssist(event: AssistEvent): void {
 // Views
 // ---------------------------------------------------------------------------
 
-type View = 'answer' | 'settings' | 'shortcuts'
+/**
+ * The panel has two views: the answer, and the Alt+H shortcut list.
+ *
+ * There is deliberately no settings screen. Everything the app reads lives in
+ * `.env`, which is edited by hand, so there is nothing for a form to write and
+ * no way for the panel to show a value that differs from what a request uses.
+ */
+type View = 'answer' | 'shortcuts'
 
 function showView(which: View): void {
   answerView.classList.toggle('hidden', which !== 'answer')
-  settingsView.classList.toggle('hidden', which !== 'settings')
   shortcutsView.classList.toggle('hidden', which !== 'shortcuts')
-  settingsButton.classList.toggle('active', which === 'settings')
   shortcutsButton.classList.toggle('active', which === 'shortcuts')
-  // Re-read on every open so a stale panel cannot show a key hint that no
-  // longer matches what is on disk.
-  if (which === 'settings') void loadSettings()
 }
 
 function currentView(): View {
-  if (!settingsView.classList.contains('hidden')) return 'settings'
   if (!shortcutsView.classList.contains('hidden')) return 'shortcuts'
   return 'answer'
 }
@@ -303,112 +280,6 @@ function currentView(): View {
 /** Open a view, or close it if it is already the one showing. */
 function toggleView(which: View): void {
   showView(currentView() === which ? 'answer' : which)
-}
-
-// ---------------------------------------------------------------------------
-// Settings
-// ---------------------------------------------------------------------------
-
-function fillProviders(providers: ProviderOption[], selected: string): void {
-  const wanted = providers.map((p) => p.id).join('|')
-  if (providerSelect.dataset['built'] !== wanted) {
-    providerSelect.replaceChildren(
-      ...providers.map((provider) => {
-        const option = document.createElement('option')
-        option.value = provider.id
-        option.textContent = provider.envHasKey
-          ? `${provider.label} · .env`
-          : provider.label
-        return option
-      })
-    )
-    providerSelect.dataset['built'] = wanted
-  }
-  if (providers.some((p) => p.id === selected)) providerSelect.value = selected
-}
-
-/** Where the key in force came from, phrased so the fix is obvious. */
-function describeKey(settings: PublicSettings): string {
-  const { configured, hint, source, envVariable, envFile } = settings.key
-  if (source === 'env' && configured) {
-    return `${envVariable || 'key'} from ${envFile || '.env'}`
-  }
-  if (configured) {
-    return `Key ending ${hint} stored. Type a new one to replace it.`
-  }
-  const variable =
-    settings.providers.find((p) => p.id === settings.provider)?.envKey || 'GROQ_API_KEY'
-  const first = settings.envSearchPaths[0]
-  return first
-    ? `No key. Put ${variable}=… in ${first}`
-    : `No key. Put ${variable}=… in .env`
-}
-
-function fillSettings(settings: PublicSettings): void {
-  if (Array.isArray(settings.providers) && settings.providers.length) {
-    fillProviders(settings.providers, settings.provider)
-  }
-  providerSelect.value = settings.provider
-  modelInput.value = settings.model
-  modelInput.placeholder = settings.defaultModel || 'model id'
-  targetSelect.value = settings.captureTarget === 'window' ? 'window' : 'display'
-  captureHotkey.value = settings.captureHotkey || 'CommandOrControl+Shift+S'
-  askHotkey.value = settings.askHotkey || 'CommandOrControl+Shift+A'
-  apiKeyInput.value = ''
-  keyHint.textContent = describeKey(settings)
-  keyHint.dataset['warn'] = String(!settings.key.configured)
-
-  const overrides = settings.envOverrides ?? []
-  const envValues = settings.envValues ?? { model: '', baseUrl: '', prompt: '' }
-  if (overrides.includes('model') && envValues.model) {
-    modelInput.placeholder = `.env: ${envValues.model}`
-  }
-  if (overrides.includes('systemPrompt') && envValues.prompt) {
-    systemPrompt.placeholder = `.env: ${envValues.prompt}`
-  }
-
-  const envPaths = settings.envSearchPaths ?? []
-  envPath.textContent = envPaths.length ? `env: ${envPaths[0]}` : ''
-
-  const notes: string[] = []
-  if (overrides.length) notes.push(`.env overrides ${overrides.join(', ')}`)
-  envHint.textContent = notes.join(' · ')
-
-  settingsPath.textContent = settings.settingsPath
-  systemPrompt.value = settings.systemPrompt
-  clearKeyPending = false
-}
-
-async function loadSettings(): Promise<void> {
-  const settings = await getSettings()
-  if (!settings) return
-  fillSettings(settings)
-}
-
-async function save(): Promise<void> {
-  saveSettingsButton.disabled = true
-  try {
-    const patch: SettingsPatch = {
-      provider: providerSelect.value,
-      model: modelInput.value.trim(),
-      systemPrompt: systemPrompt.value,
-      captureTarget: targetSelect.value === 'window' ? 'window' : 'display'
-    }
-    const key = apiKeyInput.value.trim()
-    if (key) patch.apiKey = key
-    if (clearKeyPending) patch.clearKey = true
-    if (captureHotkey.value.trim()) patch.captureHotkey = captureHotkey.value.trim()
-    if (askHotkey.value.trim()) patch.askHotkey = askHotkey.value.trim()
-
-    const settings = await saveSettings(patch)
-    fillSettings(settings)
-    showView('answer')
-    toast('Saved')
-  } catch (error) {
-    toast(String(error), 'error')
-  } finally {
-    saveSettingsButton.disabled = false
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +291,6 @@ question.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') void startCapture()
 })
 hideButton.addEventListener('click', () => void hidePanel())
-settingsButton.addEventListener('click', () => toggleView('settings'))
 shortcutsButton.addEventListener('click', () => toggleView('shortcuts'))
 sendButton.addEventListener('click', () => void resend('quick'))
 addButton.addEventListener('click', () => void stageOne())
@@ -442,32 +312,6 @@ copyButton.addEventListener('click', async () => {
     toast(String(error), 'error')
   }
 })
-
-reloadEnvButton.addEventListener('click', async () => {
-  reloadEnvButton.disabled = true
-  try {
-    const settings = await reloadEnv()
-    if (!settings) {
-      toast('Needs the desktop app.', 'error')
-      return
-    }
-    fillSettings(settings)
-    toast(settings.key.configured ? 'Key loaded' : 'No key in .env', settings.key.configured ? 'info' : 'error')
-  } catch (error) {
-    toast(String(error), 'error')
-  } finally {
-    reloadEnvButton.disabled = false
-  }
-})
-
-clearKeyButton.addEventListener('click', () => {
-  clearKeyPending = true
-  apiKeyInput.value = ''
-  keyHint.textContent = 'Deleted on save.'
-  keyHint.dataset['warn'] = 'true'
-})
-
-saveSettingsButton.addEventListener('click', () => void save())
 
 // Window dragging from the header. Buttons inside the strip must not drag.
 for (const handle of Array.from(document.querySelectorAll<HTMLElement>('[data-drag]'))) {
@@ -602,11 +446,8 @@ async function boot(): Promise<void> {
 
   const status = await protectionStatus()
   // The protection state is no longer a badge on screen; it is a tooltip on
-  // the tray and the settings hint. The panel itself stays almost empty.
+  // the tray and on the hide button. The panel itself stays almost empty.
   if (!status.enabled && status.support) hideButton.title = status.support
-
-  const settings = await getSettings()
-  if (settings) fillSettings(settings)
 
   await onProtectionChange((payload) => {
     if (!payload.enabled && payload.support) hideButton.title = payload.support

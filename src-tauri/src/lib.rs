@@ -461,6 +461,10 @@ fn report_env(app: &AppHandle) {
         .app_config_dir()
         .unwrap_or_else(|_| std::path::PathBuf::from("."));
     let (env, files) = envfile::load(Some(dir.clone()));
+    // Asked of the resolved view rather than the raw file, so "no key" means no
+    // key *for the provider in force* — the case that actually breaks a request.
+    let active = settings::EnvSettings::from_env(&env);
+    let label = providers::provider_label(&active.provider);
     let providers: Vec<&str> = providers::PROVIDERS
         .iter()
         .copied()
@@ -468,14 +472,18 @@ fn report_env(app: &AppHandle) {
         .collect();
 
     match files.first() {
-        // A `.env` that exists but sets no key is a different problem from no
-        // `.env` at all, and the message has to distinguish them.
-        Some(file) if providers.is_empty() => eprintln!(
-            "ghost-panel: {} exists but sets no API key; add GROQ_API_KEY=...",
-            file.display()
+        // A `.env` that exists but has nothing the active provider can use is a
+        // different problem from no `.env` at all — the file looks right and the
+        // app still refuses, so the message has to distinguish them.
+        Some(file) if !active.has_key() => eprintln!(
+            "ghost-panel: {} exists but has no {} key; add {}",
+            file.display(),
+            label,
+            envfile::variable_for(&active.provider)
         ),
         Some(file) => eprintln!(
-            "ghost-panel: keys loaded for {} from {}",
+            "ghost-panel: {} key loaded for {} from {}",
+            label,
             providers.join(", "),
             file.display()
         ),
@@ -483,22 +491,15 @@ fn report_env(app: &AppHandle) {
             // Name the path the app actually checked, not a generic hint.
             let paths = envfile::search_paths(Some(dir));
             eprintln!(
-                "ghost-panel: no .env found; copy .env.example to {} or paste a key in Settings",
+                "ghost-panel: no .env found; copy .env.example to {} and add {}",
                 paths
                     .first()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| ".env".to_string())
+                    .unwrap_or_else(|| ".env".to_string()),
+                envfile::variable_for(&active.provider)
             );
         }
     }
-}
-
-/// Save settings and immediately apply any hotkey change.
-#[tauri::command]
-fn save_settings(app: AppHandle, patch: settings::SettingsPatch) -> Result<settings::PublicSettings, String> {
-    let updated = assist::update_settings(app.clone(), patch)?;
-    arm_hotkeys(&app);
-    Ok(updated)
 }
 
 // ---------------------------------------------------------------------------
@@ -580,9 +581,6 @@ pub fn run() {
             assist::arm_typer,
             assist::cancel_typer,
             assist::ask_about_file,
-            assist::get_settings,
-            assist::reload_env,
-            save_settings,
             assist::list_displays,
         ])
         .run(tauri::generate_context!())

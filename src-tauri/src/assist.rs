@@ -95,7 +95,6 @@ fn resolved_from(
     warning: Option<String>,
 ) -> settings::Resolved {
     let (env, env_files) = envfile::load(Some(dir.clone()));
-    let env_paths = envfile::search_paths(Some(dir.clone()));
     for warning in envfile::loose_permissions(&env_files) {
         eprintln!("ghost-panel: {warning}");
     }
@@ -103,7 +102,6 @@ fn resolved_from(
         stored,
         env,
         env_files,
-        env_paths,
         settings_path: settings::settings_path(dir),
         warning,
     }
@@ -186,8 +184,8 @@ pub fn run_with_mode(app: AppHandle, question: String, mode: providers::Mode) {
         emit(&app, capturing);
 
         // `ask` is blocking and runs its own HTTP runtime internally, which is
-        // why this whole pipeline lives on a worker thread. `with_env` applies
-        // the .env key/model override.
+        // why this whole pipeline lives on a worker thread. Every value the
+        // request uses came from `.env`, resolved a few lines above.
         let result = providers::ask(
             &resolved.provider_settings(),
             &shot,
@@ -483,39 +481,6 @@ pub fn send_staged(app: &AppHandle, question: String, mode: providers::Mode) {
 pub fn focus_question(app: &AppHandle) {
     panel::summon(app);
     let _ = app.emit(EVENT_ASK_FOCUS, ());
-}
-
-/// Save a settings patch and report the new public view.
-#[tauri::command]
-pub(crate) fn update_settings(
-    app: AppHandle,
-    patch: settings::SettingsPatch,
-) -> Result<settings::PublicSettings, String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| format!("cannot locate the config directory: {e}"))?;
-
-    let (current, _) = settings::load(dir.clone());
-    let updated = settings::apply(current, patch);
-    save_settings(&app, &updated)?;
-
-    Ok(resolved_from(dir, updated, None).public())
-}
-
-/// The current settings, key-free, including where the key came from.
-#[tauri::command]
-pub fn get_settings(app: AppHandle) -> settings::PublicSettings {
-    let resolved = resolved(&app);
-    resolved.public()
-}
-
-/// Re-read `.env` without restarting, so editing the file is enough to pick up
-/// a new key. Returns the same view as `get_settings`.
-#[tauri::command]
-pub fn reload_env(app: AppHandle) -> settings::PublicSettings {
-    let resolved = resolved(&app);
-    resolved.public()
 }
 
 /// Ask about the screen right now, with an optional typed question.

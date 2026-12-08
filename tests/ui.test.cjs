@@ -7,7 +7,8 @@
  *   2. the answer pipeline renders only what the backend reports, as plain text
  *   3. an error from the backend is shown, and the spinner always clears
  *   4. model output is never injected as HTML
- *   5. settings never receive an API key back from the backend
+ *   5. the panel has no settings screen, so it cannot show a value that
+ *      differs from what a request uses
  */
 const fs = require('fs')
 const path = require('path')
@@ -29,29 +30,6 @@ const check = (name, cond, detail) => {
 
 const html = fs.readFileSync(path.join(ROOT, 'dist/index.html'), 'utf8')
 const inline = html.replace(/<script[^>]*src="[^"]*"[^>]*><\/script>/, '')
-
-const PROVIDERS = [
-  { id: 'groq', label: 'Groq', defaultModel: 'qwen/qwen3.8-27b', envKey: 'GROQ_API_KEY', envHasKey: false },
-  { id: 'gemini', label: 'Google Gemini', defaultModel: 'gemini-3.5-flash-lite', envKey: 'GEMINI_API_KEY', envHasKey: false },
-  { id: 'openai', label: 'OpenAI', defaultModel: 'gpt-4.1-mini', envKey: 'OPENAI_API_KEY', envHasKey: false },
-  { id: 'anthropic', label: 'Anthropic', defaultModel: 'claude-sonnet-5-5', envKey: 'ANTHROPIC_API_KEY', envHasKey: false }
-]
-
-const settingsFixture = (overrides = {}) => ({
-  provider: 'openai',
-  providerLabel: 'OpenAI',
-  model: 'gpt-4.1-mini',
-  baseUrl: '',
-  systemPrompt: '',
-  key: { configured: true, hint: 'abcd', source: 'settings', envVariable: '', envFile: '' },
-  providers: PROVIDERS,
-  envOverrides: [],
-  envValues: { model: '', baseUrl: '', prompt: '' },
-  envSearchPaths: ['/home/u/.config/app.ghostpanel.desktop/.env', '/app/contents/.env'],
-  defaultModel: 'gpt-4.1-mini',
-  settingsPath: '/home/u/.config/app.ghostpanel.desktop/settings.json',
-  ...overrides
-})
 
 async function boot({ tauri, invokeImpl }) {
   const dom = new JSDOM(inline, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'http://localhost/' })
@@ -125,7 +103,6 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'Windows: compositor drops this panel.' }
-        if (cmd === 'get_settings') return settingsFixture()
         if (cmd === 'capture_and_ask') return null
         return null
       }
@@ -176,8 +153,6 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'x' }
-        if (cmd === 'get_settings') return settingsFixture()
-        return null
       }
     })
     emit('ghost://assist', {
@@ -201,8 +176,6 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: false, error: 'Linux: no exclusion', support: 'Linux.' }
-        if (cmd === 'get_settings') return settingsFixture({ key: { configured: false, hint: '' } })
-        return null
       }
     })
 
@@ -224,57 +197,31 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       window.document.getElementById('copy').disabled === true)
   }
 
-  // ---------- 5. settings ----------
+  // ---------- 5. there is no settings screen ----------
   {
-    const { window, calls } = await boot({
+    // The panel is meant to be minimal, and every value it used to edit now
+    // lives in .env. This block is what stops a settings form creeping back in.
+    const { window } = await boot({
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
-        if (cmd === 'get_settings') return settingsFixture()
-        if (cmd === 'save_settings') return settingsFixture({ model: 'gpt-5.4-mini' })
         return null
       }
     })
-
-    window.document.getElementById('settings-button').click()
-    await new Promise((r) => setTimeout(r, 80))
-    check('settings: provider is pre-filled', window.document.getElementById('provider').value === 'openai')
-    check('settings: the model field shows the stored model',
-      window.document.getElementById('model').value === 'gpt-4.1-mini')
-    check('settings: only a hint of the key is shown',
-      /abcd/.test(text(window, 'key-hint')), text(window, 'key-hint'))
-    check('settings: the key input starts empty',
-      window.document.getElementById('api-key').value === '')
-    check('settings: the file location is shown for auditability',
-      text(window, 'settings-path').includes('settings.json'))
-
-    // Saving without typing a key must not send one.
-    window.document.getElementById('save-settings').click()
-    await new Promise((r) => setTimeout(r, 100))
-    const save = calls.find((c) => c.cmd === 'save_settings')
-    check('settings: an untouched key field sends no key',
-      save !== undefined && save.args.patch.apiKey === undefined, JSON.stringify(save?.args))
-
-    // Typing one does.
-    window.document.getElementById('settings-button').click()
-    await new Promise((r) => setTimeout(r, 50))
-    window.document.getElementById('api-key').value = '  sk-new-key-9999  '
-    window.document.getElementById('save-settings').click()
-    await new Promise((r) => setTimeout(r, 100))
-    const save2 = [...calls].reverse().find((c) => c.cmd === 'save_settings')
-    check('settings: a typed key is trimmed and sent',
-      save2.args.patch.apiKey === 'sk-new-key-9999', JSON.stringify(save2?.args))
-
-    // Clear key uses the explicit flag.
-    window.document.getElementById('settings-button').click()
-    await new Promise((r) => setTimeout(r, 50))
-    window.document.getElementById('clear-key').click()
-    window.document.getElementById('save-settings').click()
-    await new Promise((r) => setTimeout(r, 100))
-    const save3 = [...calls].reverse().find((c) => c.cmd === 'save_settings')
-    check('settings: clearing uses clearKey rather than an empty key',
-      save3.args.patch.clearKey === true && save3.args.patch.apiKey === undefined,
-      JSON.stringify(save3?.args))
+    const doc = window.document
+    for (const gone of ['settings-button', 'view-settings', 'api-key', 'provider',
+      'model', 'target', 'capture-hotkey', 'ask-hotkey', 'system-prompt',
+      'save-settings', 'reload-env', 'clear-key', 'settings-path', 'env-path']) {
+      check(`no settings: #${gone} is gone`, doc.getElementById(gone) === null)
+    }
+    // The gear was the only way in; the shortcut list button must remain.
+    check('no settings: the shortcut list is still reachable',
+      doc.getElementById('shortcuts-button') !== null)
+    // And nothing in the shipped bundle can still be *asking* for those values.
+    const bundle = fs.readFileSync(path.join(assets, jsFile), 'utf8')
+    for (const cmd of ['get_settings', 'save_settings', 'reload_env']) {
+      check(`no settings: the ${cmd} command is not invoked`, !bundle.includes(cmd))
+    }
   }
 
   // ---------- 6. the new hotkey surface ----------
@@ -283,7 +230,6 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
-        if (cmd === 'get_settings') return settingsFixture()
         if (cmd === 'capture_and_ask' || cmd === 'ask_last_shot') return null
         // Two frames are staged, so Send is a legitimate click here.
         if (cmd === 'staged_count') return { count: 2, max: 3 }
@@ -357,207 +303,20 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
-        if (cmd === 'get_settings')
-          return settingsFixture({
-            captureHotkey: 'CommandOrControl+Alt+1',
-            askHotkey: 'CommandOrControl+Alt+2',
-            captureTarget: 'window',
-            quickQuestion: 'translate this'
-          })
         return null
       }
     })
 
-    check('settings: the configured capture hotkey is shown, not a default',
-      window.document.getElementById('capture-hotkey').value === 'CommandOrControl+Alt+1',
-      window.document.getElementById('capture-hotkey').value)
-    check('settings: the configured ask hotkey is shown',
-      window.document.getElementById('ask-hotkey').value === 'CommandOrControl+Alt+2')
-    check('settings: the capture target is restored',
-      window.document.getElementById('target').value === 'window')
-
-    window.document.getElementById('settings-button').click()
+    emit('ghost://shortcuts', undefined)
     await new Promise((r) => setTimeout(r, 60))
-    check('settings: opening settings shows the settings view',
-      !window.document.getElementById('view-settings').classList.contains('hidden'))
-
     emit('ghost://focus-question', undefined)
     await new Promise((r) => setTimeout(r, 60))
     check('ask hotkey: panel returns to the answer view',
       !window.document.getElementById('view-answer').classList.contains('hidden'))
+    check('ask hotkey: the shortcut overlay closes',
+      window.document.getElementById('view-shortcuts').classList.contains('hidden'))
     check('ask hotkey: the question box has focus',
       window.document.activeElement?.id === 'question', window.document.activeElement?.id)
-  }
-
-
-  // ---------- 9. .env keys ----------
-  {
-    // A key that arrives from .env: the UI must show where it came from and
-    // must never render the key itself.
-    const { window, calls } = await boot({
-      tauri: true,
-      invokeImpl: async (cmd) => {
-        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
-        if (cmd === 'get_settings')
-          return settingsFixture({
-            provider: 'groq',
-            providerLabel: 'Groq',
-            model: 'qwen/qwen3.8-27b',
-            defaultModel: 'qwen/qwen3.8-27b',
-            key: {
-              configured: true,
-              hint: 'gsk\u2026abcd',
-              source: 'env',
-              envVariable: 'GROQ_API_KEY',
-              envFile: '/home/u/.config/app.ghostpanel.desktop/.env'
-            },
-            providers: PROVIDERS.map((p) => (p.id === 'groq' ? { ...p, envHasKey: true } : p))
-          })
-        if (cmd === 'reload_env')
-          return settingsFixture({
-            provider: 'groq',
-            providerLabel: 'Groq',
-            key: {
-              configured: true, hint: 'gsk\u2026wxyz', source: 'env',
-              envVariable: 'GROQ_API_KEY', envFile: '/app/contents/.env'
-            },
-            providers: PROVIDERS.map((p) => (p.id === 'groq' ? { ...p, envHasKey: true } : p))
-          })
-        return null
-      }
-    })
-
-    window.document.getElementById('settings-button').click()
-    await new Promise((r) => setTimeout(r, 80))
-
-    const doc = window.document
-    check('env: provider list comes from the backend',
-      doc.getElementById('provider').options.length === 4,
-      `${doc.getElementById('provider').options.length} options`)
-    check('env: groq is first in the list',
-      doc.getElementById('provider').options[0].value === 'groq',
-      doc.getElementById('provider').options[0]?.value)
-    check('env: the .env-backed provider is marked',
-      /\.env/.test(doc.getElementById('provider').options[0].textContent),
-      doc.getElementById('provider').options[0].textContent)
-
-    const hint = doc.getElementById('key-hint').textContent
-    check('env: the key source is stated', /GROQ_API_KEY/.test(hint), hint)
-    check('env: the file it came from is stated', /\/home\/u\/.+\.env/.test(hint), hint)
-    check('env: the key value is never rendered', !/gsk_|gsk[A-Za-z0-9]{10}/.test(hint), hint)
-    check('env: a found key is not flagged as missing',
-      doc.getElementById('key-hint').dataset.warn === 'false')
-
-    const where = doc.getElementById('env-path').textContent
-    check('env: the primary .env path is shown', /\/home\/u\/.+\/\.env/.test(where), where)
-    check('env: the primary path is the one shown', /\/home\/u\//.test(doc.getElementById('env-path').textContent),
-      doc.getElementById('env-path').textContent)
-
-    // Reload .env must re-invoke the backend and repaint, not just toast.
-    doc.getElementById('reload-env').click()
-    await new Promise((r) => setTimeout(r, 80))
-    check('env: reload asks the backend', calls.some((c) => c.cmd === 'reload_env'))
-    check('env: reload repaints the hint',
-      /contents\/\.env/.test(doc.getElementById('key-hint').textContent),
-      doc.getElementById('key-hint').textContent)
-    check('env: reload reports success', !doc.getElementById('toast').classList.contains('hidden'))
-  }
-
-  // ---------- 9b. values from .env are shown as overriding, not hidden ----------
-  {
-    const { window } = await boot({
-      tauri: true,
-      invokeImpl: async (cmd) => {
-        if (cmd === 'protection_status') return { enabled: false, error: null, support: 'ok' }
-        if (cmd === 'get_settings')
-          return settingsFixture({
-            provider: 'groq',
-            providerLabel: 'Groq',
-            model: '',
-            systemPrompt: '',
-            key: {
-              configured: true, hint: 'gsk\u2026abcd', source: 'env',
-              envVariable: 'GROQ_API_KEY', envFile: '/app/.env'
-            },
-            envOverrides: ['provider', 'model', 'systemPrompt', 'apiKey'],
-            envValues: {
-              model: 'qwen/qwen3.8-27b',
-              baseUrl: '',
-              prompt: 'answer in Hindi'
-            }
-          })
-        return null
-      }
-    })
-
-    window.document.getElementById('settings-button').click()
-    await new Promise((r) => setTimeout(r, 80))
-    const doc = window.document
-    check('override: the model field says .env wins',
-      /\.env/.test(doc.getElementById('model').placeholder) &&
-        /qwen\/qwen3\.8-27b/.test(doc.getElementById('model').placeholder),
-      doc.getElementById('model').placeholder)
-    check('override: the prompt field says .env wins',
-      /answer in Hindi/.test(doc.getElementById('system-prompt').placeholder),
-      doc.getElementById('system-prompt').placeholder)
-    check('override: the list of overridden fields is shown',
-      /model/.test(doc.getElementById('env-hint').textContent) &&
-        /apiKey/.test(doc.getElementById('env-hint').textContent),
-      doc.getElementById('env-hint').textContent)
-    check('override: the stored value is still what the form holds',
-      doc.getElementById('model').value === '',
-      doc.getElementById('model').value)
-  }
-
-  // ---------- 10. no key anywhere ----------
-  {
-    const { window } = await boot({
-      tauri: true,
-      invokeImpl: async (cmd) => {
-        if (cmd === 'protection_status') return { enabled: false, error: null, support: 'ok' }
-        if (cmd === 'get_settings')
-          return settingsFixture({
-            provider: 'groq',
-            providerLabel: 'Groq',
-            key: { configured: false, hint: '', source: 'missing', envVariable: '', envFile: '' },
-            providers: PROVIDERS
-          })
-        return null
-      }
-    })
-
-    window.document.getElementById('settings-button').click()
-    await new Promise((r) => setTimeout(r, 80))
-    const doc = window.document
-    const hint = doc.getElementById('key-hint').textContent
-    check('no key: says which variable to set', /GROQ_API_KEY=/.test(hint), hint)
-    check('no key: says which file to put it in', /\.env/.test(hint), hint)
-    check('no key: is flagged as a warning', doc.getElementById('key-hint').dataset.warn === 'true')
-  }
-
-  // ---------- 11. old settings payloads still render ----------
-  {
-    // A backend that predates the env feature returns no providers/envSearchPaths;
-    // the panel must degrade instead of throwing.
-    const { window } = await boot({
-      tauri: true,
-      invokeImpl: async (cmd) => {
-        if (cmd === 'protection_status') return { enabled: false, error: null, support: 'ok' }
-        if (cmd === 'get_settings')
-          return {
-            provider: 'openai', providerLabel: 'OpenAI', model: 'gpt-4.1-mini',
-            baseUrl: '', systemPrompt: '', key: { configured: true, hint: 'abcd' },
-            defaultModel: 'gpt-4.1-mini', settingsPath: '/tmp/settings.json'
-          }
-        return null
-      }
-    })
-
-    window.document.getElementById('settings-button').click()
-    await new Promise((r) => setTimeout(r, 80))
-    check('compat: a payload without providers still renders',
-      window.document.getElementById('model').value === 'gpt-4.1-mini',
-      window.document.getElementById('model').value)
   }
 
   // ---------- 12. the panel is near-white and colourless ----------
@@ -566,8 +325,6 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
-        if (cmd === 'get_settings') return settingsFixture()
-        return null
       }
     })
     const doc = window.document
@@ -625,7 +382,6 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
-        if (cmd === 'get_settings') return settingsFixture()
         if (cmd === 'staged_count') return { count: staged, max: 3 }
         if (cmd === 'capture_stage') return null
         if (cmd === 'clear_staged') { const n = staged; staged = 0; return n }
@@ -676,7 +432,6 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
-        if (cmd === 'get_settings') return settingsFixture()
         if (cmd === 'staged_count') return { count: 0, max: 3 }
         if (cmd === 'arm_typer') { armCount++; return 42 }
         return null
@@ -737,7 +492,6 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       tauri: true,
       invokeImpl: async (cmd) => {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
-        if (cmd === 'get_settings') return settingsFixture()
         if (cmd === 'staged_count') return { count: 0, max: 3 }
         if (cmd === 'arm_typer') throw new Error('no answer to type')
         return null
