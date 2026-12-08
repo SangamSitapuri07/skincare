@@ -662,34 +662,64 @@ fn report_env(app: &AppHandle) {
         .filter(|id| env.key_for(id).is_some())
         .collect();
 
-    match files.first() {
-        // A `.env` that exists but has nothing the active provider can use is a
-        // different problem from no `.env` at all — the file looks right and the
-        // app still refuses, so the message has to distinguish them.
-        Some(file) if !active.has_key() => eprintln!(
-            "ghost-panel: {} exists but has no {} key; add {}",
-            file.display(),
-            label,
-            envfile::variable_for(&active.provider)
-        ),
-        Some(file) => eprintln!(
-            "ghost-panel: {} key loaded for {} from {}",
-            label,
-            providers.join(", "),
-            file.display()
-        ),
-        None => {
-            // Name the path the app actually checked, not a generic hint.
-            let paths = envfile::search_paths(Some(dir));
-            eprintln!(
-                "ghost-panel: no .env found; copy .env.example to {} and add {}",
-                paths
-                    .first()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| ".env".to_string()),
-                envfile::variable_for(&active.provider)
-            );
+    // A key that is present but belongs to a provider that is not in force is
+    // the single most confusing state this app can be in: the file looks
+    // configured and the app behaves as if it were not. Reported for every
+    // branch below, because a `.env` with only `GROQ_API_KEY=...` hits the
+    // first one — `hosted` never reads a key, so `has_key` is false and the
+    // old message claimed a key was missing from a file that visibly had one.
+    let stray = active.stray_keys(&env);
+
+    if active.provider == "hosted" {
+        // Hosted needs no key at all. Say that plainly instead of naming a
+        // variable to add, which would be advice for a different provider.
+        match files.first() {
+            Some(file) => eprintln!(
+                "ghost-panel: provider is hosted (signed in with a code); no key is read, {} is not used",
+                file.display()
+            ),
+            None => eprintln!(
+                "ghost-panel: provider is hosted; no key needed, sign in with the code and password from the dashboard"
+            ),
         }
+    } else {
+        match files.first() {
+            // A `.env` that exists but has nothing the active provider can use
+            // is a different problem from no `.env` at all — the file looks
+            // right and the app still refuses.
+            Some(file) if !active.has_key() => eprintln!(
+                "ghost-panel: {} exists but has no {} key; add {}",
+                file.display(),
+                label,
+                envfile::variable_for(&active.provider)
+            ),
+            Some(file) => eprintln!(
+                "ghost-panel: {} key loaded for {} from {}",
+                label,
+                providers.join(", "),
+                file.display()
+            ),
+            None => {
+                // Name the path the app actually checked, not a generic hint.
+                let paths = envfile::search_paths(Some(dir));
+                eprintln!(
+                    "ghost-panel: no .env found; copy .env.example to {} and add {}",
+                    paths
+                        .first()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| ".env".to_string()),
+                    envfile::variable_for(&active.provider)
+                );
+            }
+        }
+    }
+
+    if !stray.is_empty() {
+        eprintln!(
+            "ghost-panel: {} in .env is ignored — provider is {}; set GHOST_PROVIDER=groq to call Groq directly, or delete the key (hosted needs none)",
+            stray.join(", "),
+            active.provider
+        );
     }
 }
 

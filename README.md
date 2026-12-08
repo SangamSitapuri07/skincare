@@ -28,7 +28,7 @@ Ctrl/Cmd+Shift+A  ─►  panel appears, question box focused, type then Enter
 | --- | --- |
 | **Silent capture** | A global hotkey grabs the display in Rust. No shutter sound, no preview window, no notification, and no GDI `BitBlt` for anti-cheat to hook. |
 | **Panel invisible to recorders** | On Windows 10 2004+ the panel is marked `WDA_EXCLUDEFROMCAPTURE`, so OBS, Zoom, Teams, Meet, PrintScreen and the Snipping Tool show the desktop behind it — not it, and not a black box. |
-| **Groq by default** | `GROQ_API_KEY` in a `.env` file is all it needs. Gemini, OpenAI and Anthropic are one line away. The key never reaches the webview. |
+| **No key on your machine** | The default is the hosted server: sign in with an 8-digit code and the provider key stays on the server. A `.env` is optional, and a key in it is ignored unless you also set `GHOST_PROVIDER` to that provider. |
 | **Answer in place** | Streaming stage updates ("capturing", "thinking"), the answer, the model and latency, a Copy button, and exactly how many KB were uploaded. |
 | **Runs in the background** | Nothing on screen at launch. `Alt+/` raises the panel, `Alt+/` dismisses it, the tray icon always brings it back. |
 
@@ -85,9 +85,19 @@ cp .env.example .env
 #   GHOST_API_BASE=https://your-project.supabase.co/functions/v1/skincare
 ```
 
-`GHOST_PROVIDER` still picks the provider for a self-hosted build
-(`groq` by default, or `gemini` with a `GEMINI_API_KEY`). That path is for
-development; the shared deployment uses Groq server-side.
+`GHOST_PROVIDER` picks the provider. **The default is `hosted`**, including for
+a self-hosted build — leaving the file empty is a valid configuration. The
+direct providers (`groq`, `gemini`, `openai`, `anthropic`) are for development
+and need the provider named *and* its key present:
+
+```env
+GHOST_PROVIDER=groq
+GROQ_API_KEY=gsk_...
+```
+
+A key **on its own does nothing**. `GROQ_API_KEY=...` without `GHOST_PROVIDER`
+resolves to `hosted`, which never reads a key — the app says so at startup
+rather than leaving it to be discovered from a failed request:
 
 ### Personal install: hosted mode
 

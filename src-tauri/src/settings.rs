@@ -113,6 +113,29 @@ impl EnvSettings {
     pub fn has_key(&self) -> bool {
         !self.api_key.trim().is_empty()
     }
+
+    /// Keys present in `.env` that the provider in force will not use.
+    ///
+    /// The common mistake is a `.env` containing only `GROQ_API_KEY=...` with no
+    /// `GHOST_PROVIDER`. The provider resolves to `hosted`, so that key is never
+    /// read — and because hosted is the server path, no key is *needed*. The
+    /// file then looks like it is doing something while having no effect at
+    /// all, which is worth one line at startup rather than a silent surprise.
+    ///
+    /// Empty for a key that is actually in use, and empty when there are none.
+    pub fn stray_keys(&self, env: &crate::envfile::EnvValues) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for id in crate::providers::PROVIDERS {
+            // `hosted` has no key of its own; the session token fills that slot.
+            if *id == "hosted" || *id == self.provider {
+                continue;
+            }
+            if env.key_for(id).is_some() {
+                out.push(crate::envfile::variable_for(id));
+            }
+        }
+        out
+    }
 }
 
 /// The only things the app remembers for itself.
@@ -298,6 +321,31 @@ mod tests {
         let signed_in = resolved.provider_settings_with(Some("sk_session"));
         assert_eq!(signed_in.provider, "hosted");
         assert_eq!(signed_in.api_key, "sk_session");
+    }
+
+    /// The exact state a `.env` with only `GROQ_API_KEY=...` produces.
+    ///
+    /// The provider stays `hosted`, the key is never read, and the only thing
+    /// that changed is that the app can now say why out loud instead of leaving
+    /// it to be deduced from a failed request.
+    #[test]
+    fn a_key_with_no_provider_setting_is_reported_as_unused() {
+        let env = env_with(Some("gsk_orphan"), None);
+        let active = EnvSettings::from_env(&env);
+
+        assert_eq!(active.provider, "hosted");
+        assert!(active.api_key.is_empty(), "hosted must not adopt a Groq key");
+        assert_eq!(active.stray_keys(&env), vec!["GROQ_API_KEY"]);
+    }
+
+    #[test]
+    fn a_key_that_is_actually_in_use_is_not_reported_as_unused() {
+        let env = env_with(Some("gsk_live"), Some("groq"));
+        let active = EnvSettings::from_env(&env);
+
+        assert_eq!(active.provider, "groq");
+        assert_eq!(active.api_key, "gsk_live");
+        assert!(active.stray_keys(&env).is_empty());
     }
 
     #[test]
