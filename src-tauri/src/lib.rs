@@ -62,6 +62,45 @@ struct ProtectionPayload {
     support: &'static str,
 }
 
+/// Whether this platform's `set_content_protected` call actually does
+/// something.
+///
+/// This matters because the underlying Tauri call returns `Ok` everywhere:
+/// on Linux `tao` compiles the call to a no-op, on macOS 15+ the flag is set
+/// but ScreenCaptureKit ignores it. Reporting a bare success there would be a
+/// green badge for a protection that does not exist, so the UI is told which
+/// platform can be trusted.
+fn exclusion_is_real() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Genuine up to macOS 14. ScreenCaptureKit on 15+ ignores the flag, and
+        // that is not detectable at runtime (only the recorder knows which
+        // framework it uses), so the OS version is the signal. If the version
+        // cannot be read, report "not real" rather than assume safe.
+        macos_major_version().map(|v| v < 15).unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+/// Best-effort macOS major version from `sw_vers`, used only to phrase the UI.
+/// Deliberately does not pull in a crate for this.
+#[cfg(target_os = "macos")]
+fn macos_major_version() -> Option<u32> {
+    let out = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().split('.').next()?.parse().ok()
+}
+
 /// What this platform can actually do, in one line for the UI.
 fn support_note() -> &'static str {
     #[cfg(target_os = "windows")]
@@ -88,13 +127,23 @@ fn panel(app: &AppHandle) -> Option<WebviewWindow> {
 
 /// Apply (or clear) capture protection on one window.
 ///
-/// `Ok(())` means the OS accepted the call. On macOS 15+ that is still not a
-/// promise that recorders will miss the window — `support_note()` says so in
-/// the UI.
+/// The Tauri call is made everywhere so the state is set even on platforms
+/// that ignore it. But a bare `Ok(())` from Tauri is not evidence of anything:
+/// on Linux the flag is never applied, and on macOS 15+ the OS ignores it while
+/// still returning success. So on platforms where exclusion is not real this
+/// returns an explanatory error instead of a false positive, and the caller
+/// keeps the toggle honest.
 fn protect_window(window: &WebviewWindow, protected: bool) -> Result<(), String> {
     window
         .set_content_protected(protected)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    // Turning protection *off* is always fine to report as done.
+    if protected && !exclusion_is_real() {
+        return Err(support_note().to_string());
+    }
+
+    Ok(())
 }
 
 /// The last state we asked for.
@@ -312,11 +361,14 @@ pub fn run() {
 
             build_tray(&handle)?;
 
-            // Start protected, and report what the platform really offers.
+            // The flag is set on every platform (it is harmless where ignored),
+            // but the toggle only starts ON where exclusion actually happens.
             if let Some(window) = app.get_webview_window(PANEL) {
-                match protect_window(&window, true) {
-                    Ok(()) => record(&handle, true, None),
-                    Err(err) => record(&handle, false, Some(err)),
+                let _ = window.set_content_protected(true);
+                if exclusion_is_real() {
+                    record(&handle, true, None);
+                } else {
+                    record(&handle, false, Some(support_note().to_string()));
                 }
             }
 

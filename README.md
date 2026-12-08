@@ -94,11 +94,15 @@ Three details worth knowing before you extend it:
    HWND/NSWindow. Any dialog or popup you add later needs its own
    `set_content_protected(true)` call, or it will appear in recordings while the
    main panel does not.
-2. **Tauri cannot read the flag back.** There is no `is_content_protected()` in
-   Tauri 2 (Electron has one). This app therefore tracks the state it *asked
-   for* in `ProtectionState` and re-applies it on focus. That is also why a
-   macOS 15+ "success" is labelled as a platform limitation instead of a working
-   protection.
+2. **A successful call is not proof of protection.** Tauri 2 has no
+   `is_content_protected()` readback (Electron does), and its setter returns
+   `Ok` on *every* platform: on Linux `tao` compiles the call to a no-op, and on
+   macOS 15+ the flag is set but ScreenCaptureKit ignores it. So the app tracks
+   what it requested in `ProtectionState`, re-applies it on focus, and gates the
+   green state on `exclusion_is_real()` — a per-platform capability check
+   (Windows: yes; macOS: version < 15; Linux: no). Where exclusion is not real
+   the toggle stays OFF and shows the reason, instead of a green badge for
+   protection that does not exist.
 3. **Affinity can be dropped by hide/show.** The tray "Show panel" path re-arms
    protection, so the window does not silently become capturable after a
    panic hide.

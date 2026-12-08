@@ -75,14 +75,31 @@ in theory implement one, but no mainstream one does. The only portable answer is
 | A browser page | Absolutely not — the tab is inside the window being recorded; nothing a page does can escape that. |
 | PiP / separate display | Works, but is not "invisible". |
 
+## Why "the API returned success" is not enough
+
+Verified in the framework sources, not assumed:
+
+- `tao` (the windowing layer under Tauri) implements `set_content_protection`
+  on Windows as `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` and on macOS
+  as `NSWindow.setSharingType(.none)`.
+- On **Linux** the same method is compiled to a no-op — the parameter is
+  `#[allow(unused)]` and no platform call is made. It still returns `Ok`.
+- On **macOS 15+** the sharing type *is* set, but ScreenCaptureKit ignores it,
+  so the call succeeds while recorders still see the window.
+
+So a boolean "did the call succeed" is misleading on two of three platforms.
+Ghost Panel therefore separates **requested state** (what we asked for) from
+**effective state** (whether the platform can honour it), which is why the
+toggle renders off with an explanation on Linux and on macOS 15+.
+
 ## What Ghost Panel does about the gaps
 
 1. Platform-appropriate API call, with the black-box fallback documented rather
    than hidden.
 2. **Panic-hide on a global hotkey** — the one method that works everywhere,
    because a window that is not on screen is not in any frame.
-3. A visible status line that reports the platform's real capability, so nobody
-   trusts a "success" that Apple silently ignores.
+3. A per-platform capability check that keeps the green state honest, so nobody
+   trusts a "success" the OS silently ignores.
 
 ## Testing your setup
 
