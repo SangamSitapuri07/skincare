@@ -222,7 +222,7 @@ fn describe_capture_error(raw: String) -> String {
         if lowered.contains("permission") || lowered.contains("denied") || lowered.contains("declined")
         {
             return format!(
-                "macOS blocked the capture ({raw}). Allow screen recording for Ghost Panel in \
+                "macOS blocked the capture ({raw}). Allow screen recording for Display Helper in \
                  System Settings > Privacy & Security > Screen Recording, then restart the app."
             );
         }

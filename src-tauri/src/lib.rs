@@ -1,4 +1,4 @@
-//! Ghost Panel — press a hotkey, the screen is captured with no popup, the
+//! Display Helper — press a hotkey, the screen is captured with no popup, the
 //! image goes to a vision model, and the answer appears in a floating panel
 //! that screen recorders do not see.
 //!

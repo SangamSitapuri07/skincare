@@ -147,7 +147,7 @@ pub fn provider_label(provider: &str) -> &'static str {
         "gemini" => "Google Gemini",
         "openai" => "OpenAI",
         "anthropic" => "Anthropic",
-        "hosted" => "Ghost Panel (hosted)",
+        "hosted" => "Display Helper (hosted)",
         _ => "Unknown provider",
     }
 }
@@ -403,7 +403,7 @@ fn groq(
 }
 
 // ---------------------------------------------------------------------------
-// Hosted — the Ghost Panel edge function, holding the provider key
+// Hosted — the Display Helper edge function, holding the provider key
 // ---------------------------------------------------------------------------
 
 /// Ask the backend instead of a provider directly.
@@ -429,12 +429,18 @@ fn hosted(
 ) -> Result<String, String> {
     if settings.api_key.trim().is_empty() {
         return Err(
-            "Not signed in to Ghost Panel. Sign in with your code and password first.".to_string(),
+            "Not signed in to Display Helper. Sign in with your code and password first.".to_string(),
         );
     }
 
+    // `?r=` rather than a path segment, and through the same helper the gate
+    // uses. The edge function routes on `?r=` first and only falls back to the
+    // path; `/chat` matched no route at all, so the request came back as the
+    // admin dashboard's HTML and failed to parse as JSON with the infamous
+    // "expected value at line 1 column 1". Sign-in worked throughout, because
+    // `login` and `me` already went through this helper.
     let base = base_url(settings, crate::gate::DEFAULT_API_BASE);
-    let url = format!("{}/chat", base.trim_end_matches('/'));
+    let url = crate::gate::route(base.trim_end_matches('/'), "chat");
 
     let mut content: Vec<serde_json::Value> = images
         .iter()
@@ -464,7 +470,7 @@ fn hosted(
         .bearer_auth(settings.api_key.trim())
         .json(&body)
         .send()
-        .map_err(|e| format!("could not reach the Ghost Panel server: {e}"))?;
+        .map_err(|e| format!("could not reach the Display Helper server: {e}"))?;
 
     let status = response.status();
     let raw = response.text().unwrap_or_default();
@@ -496,7 +502,7 @@ fn hosted(
         };
     }
     if !status.is_success() {
-        return Err(http_error("Ghost Panel", code, &raw));
+        return Err(http_error("Display Helper", code, &raw));
     }
 
     let parsed: serde_json::Value =
@@ -910,7 +916,7 @@ mod tests {
     fn hosted_is_offered_and_labelled() {
         assert!(PROVIDERS.contains(&"hosted"));
         assert!(supports_vision("hosted"));
-        assert_eq!(provider_label("hosted"), "Ghost Panel (hosted)");
+        assert_eq!(provider_label("hosted"), "Display Helper (hosted)");
     }
 
     #[test]
@@ -1063,5 +1069,37 @@ mod tests {
 
         s.base_url = Some("  ".into());
         assert_eq!(base_url(&s, "https://api.openai.com/v1"), "https://api.openai.com/v1");
+    }
+
+    /// The hosted chat URL must use the `?r=` form, not a path segment.
+    ///
+    /// It used to be `{base}/chat`. The edge function routes on `?r=` first and
+    /// falls back to the path, and `/chat` matched no route — so a successful
+    /// sign-in was followed by every answer failing to parse, because the
+    /// reply was the admin dashboard's HTML. `expected value at line 1 column
+    /// 1` was the whole message the user saw, and it pointed at the parser
+    /// rather than at the route.
+    #[test]
+    fn hosted_chat_routes_through_the_query_form() {
+        let s = ProviderSettings {
+            base_url: None,
+            ..Default::default()
+        };
+        let base = base_url(&s, "https://fn.example/skincare");
+        let url = crate::gate::route(&base, "chat");
+
+        assert_eq!(url, "https://fn.example/skincare/?r=chat");
+        assert!(
+            url.contains("?r=chat"),
+            "the edge function only sees a route it can match in ?r=: {url}"
+        );
+        assert!(!url.ends_with("/chat"), "a path segment matches no route: {url}");
+    }
+
+    /// And the label the failure text is wrapped in is the app's own name.
+    #[test]
+    fn the_hosted_provider_does_not_name_another_product() {
+        assert_eq!(provider_label("hosted"), "Display Helper (hosted)");
+        assert!(!provider_label("hosted").contains("Ghost"));
     }
 }
