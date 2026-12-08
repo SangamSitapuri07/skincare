@@ -37,7 +37,9 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": [
+      "nsis"
+    ],
     "resources": {
       "../.env.example": "contents/.env.example"
     },

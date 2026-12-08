@@ -425,6 +425,66 @@ the server says 401/403.
 `gate.json` holds a hash of the code plus this machine's fingerprint. A copied
 config directory on a second machine is refused — see `src-tauri/src/gate.rs`.
 
+## Building the exe
+
+### What comes out
+
+| File | Where | What it is |
+| --- | --- | --- |
+| `Ghost Panel_0.5.0_x64-setup.exe` | `src-tauri/target/release/bundle/nsis/` | the one you send people |
+| `ghost-panel.exe` | `src-tauri/target/release/` | the same app, no installer |
+
+The installer name comes from `productName` in `src-tauri/tauri.conf.json` plus
+the version in `Cargo.toml`. To ship a differently named binary, change
+`productName` — but note the name is also on the Start Menu entry and in
+Programs & Features, so it should be something you are happy to see there.
+
+```bash
+GHOST_API_BASE=https://auwcmcfsdacwallwmgfk.supabase.co/functions/v1/skincare npm run build
+```
+
+`GHOST_API_BASE` bakes the endpoint in. Without it the built-in default is used,
+which is the same URL, so the app works either way — the variable matters when
+you point a build at a different deployment.
+
+### On the file size
+
+A native Windows app that captures the screen, holds HTTPS and types into other
+windows cannot be tens of kilobytes. The floor here is set by what is linked in:
+
+| Piece | Roughly | Why it is there |
+| --- | --- | --- |
+| TLS (`rustls` + `ring`) | 2-3 MB | HTTPS to the backend |
+| `tauri` + `wry` + `tao` | 4-6 MB | the window and the webview host |
+| `xcap` + Win32 bindings | 1-2 MB | screen capture, incl. WGC |
+| `image` codecs | ~1 MB | JPEG/PNG |
+| `enigo` | small | typing into other apps |
+
+Realistic output after `strip`/`lto`/`opt-level="s"`: **a single-digit-megabyte
+exe**, and the NSIS installer is roughly the same. It will not be 456 KB, and
+any build of this feature set that claims to be is either compressing the
+binary with a packer (which is the thing that gets flagged by antivirus) or has
+left something out.
+
+What is already done to keep it small:
+
+- `opt-level = "s"` — optimise for size, not speed
+- `lto = true`, `codegen-units = 1` — cross-crate inlining then dead-code removal
+- `strip = "symbols"` — no symbol table at all
+- `panic = "abort"` — no unwinding tables
+- `image` with only `jpeg` and `png`; `xcap` with only the features it needs
+- one webview, no bundled Chromium (WebView2 is a system component)
+
+### What would not help
+
+- **Packing or compressing the exe.** Shrinks the file on disk, expands in
+  memory, and gets flagged as suspicious by Windows Defender and every
+  enterprise AV. You would trade 2 MB for "this file is dangerous".
+- **Stripping the WGC capture path** to save a megabyte. It is the reason
+  anti-cheat cannot hook `BitBlt`.
+- **Dropping TLS** for a smaller download. There is no HTTP fallback worth
+  having.
+
 ## On reverse engineering
 
 You cannot make a desktop binary that cannot be reverse engineered. Anyone who
