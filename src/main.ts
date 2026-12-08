@@ -19,7 +19,6 @@ import {
   protectionStatus,
   runningInTauri,
   startDrag,
-  stepTyper,
   resizePanel,
   type AssistEvent
 } from './tauri'
@@ -416,25 +415,14 @@ async function toggleTyper(): Promise<void> {
   }
   try {
     const wasArmed = panel.classList.contains('armed')
-    // Already armed: one press advances the run. Rust decides what that means
-    // — one character in char mode, the whole answer in whole mode — so the
-    // panel never needs to know which mode is configured.
-    if (wasArmed) {
-      const progress = await stepTyper()
-      if (progress) {
-        setArmed(!progress.finished, progress.total)
-        setState(
-          progress.finished ? 'Typed' : `Typing ${progress.done}/${progress.total}`,
-          'idle'
-        )
-        if (progress.finished) toast('Done')
-        return
-      }
-      // Nothing was armed after all; fall through and arm.
-    }
     const chars = await armTyper()
-    setArmed(true, chars)
-    toast('Armed — focus the window, then press Ctrl+Shift+Y')
+    // `arm_typer` is a toggle in Rust as well, so mirror whichever way it went.
+    setArmed(!wasArmed, chars)
+    if (!wasArmed) {
+      toast('Armed — focus the window, then press Ctrl+Shift+Y')
+    } else {
+      toast('Typing…')
+    }
   } catch (error) {
     setArmed(false)
     setState(String(error), 'error')
