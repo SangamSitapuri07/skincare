@@ -286,7 +286,7 @@ fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str
                 table.push((s, action));
             }
             Some(_) => {}
-            None => eprintln!("ghost-panel: ignoring unparsable hotkey '{accel}' for {action}"),
+            None => eprintln!("display-helper: ignoring unparsable hotkey '{accel}' for {action}"),
         }
     };
 
@@ -510,10 +510,10 @@ fn apply_window_hiding(app: &AppHandle) {
     match window.hwnd() {
         Ok(h) => {
             if let Err(err) = hide::hide_window(h.0 as isize) {
-                eprintln!("ghost-panel: window hiding failed: {err}");
+                eprintln!("display-helper: window hiding failed: {err}");
             }
         }
-        Err(err) => eprintln!("ghost-panel: no window handle for hiding: {err}"),
+        Err(err) => eprintln!("display-helper: no window handle for hiding: {err}"),
     }
 }
 
@@ -638,7 +638,7 @@ fn arm_hotkeys(app: &AppHandle) {
     let (stored, _) = assist::load_settings(app);
     for (shortcut, action) in hotkeys_for(&stored) {
         if let Err(err) = manager.register(shortcut) {
-            eprintln!("ghost-panel: cannot register {action} hotkey ({shortcut}): {err}");
+            eprintln!("display-helper: cannot register {action} hotkey ({shortcut}): {err}");
         }
     }
 }
@@ -646,6 +646,49 @@ fn arm_hotkeys(app: &AppHandle) {
 /// Say once, on stderr, where the key came from. `npm run dev` shows this, and
 /// it is the difference between "the app is broken" and "the key is in the
 /// wrong directory".
+/// Carry an existing install over to the renamed identifier.
+///
+/// The config directory is derived from the bundle identifier, so renaming
+/// `app.ghostpanel.desktop` to `app.displayhelper.desktop` moves where the app
+/// looks — and `session.json` lives in the old place. Without this, everyone
+/// who had already signed in would be shown the sign-in card after updating and
+/// would have to type their code again, for a reason that has nothing to do
+/// with them.
+///
+/// Runs once: if the new directory already has a session, or the old directory
+/// does not exist, there is nothing to do. Only files whose absence would be
+/// felt are copied — the session, the machine binding, and settings.
+fn migrate_config_dir() {
+    let Ok(current) = std::env::var("APPDATA") else {
+        return;
+    };
+    let old = std::path::PathBuf::from(&current).join("app.ghostpanel.desktop");
+    if !old.is_dir() {
+        return;
+    }
+
+    // `app_config_dir()` is not reachable without an AppHandle here, and this
+    // has to run before the builder so the very first access check sees it.
+    // Tauri puts the config under `%APPDATA%/<identifier>`, so the new path is
+    // the same shape with the new name.
+    let new = std::path::PathBuf::from(&current).join("app.displayhelper.desktop");
+    if new.join("session.json").is_file() {
+        return; // already migrated, or signed in here since
+    }
+
+    if std::fs::create_dir_all(&new).is_err() {
+        return;
+    }
+
+    for name in ["session.json", "gate.json", "settings.json", ".env"] {
+        let from = old.join(name);
+        let to = new.join(name);
+        if from.is_file() && !to.exists() {
+            let _ = std::fs::copy(&from, &to);
+        }
+    }
+}
+
 fn report_env(app: &AppHandle) {
     let dir = app
         .path()
@@ -675,11 +718,11 @@ fn report_env(app: &AppHandle) {
         // variable to add, which would be advice for a different provider.
         match files.first() {
             Some(file) => eprintln!(
-                "ghost-panel: provider is hosted (signed in with a code); no key is read, {} is not used",
+                "display-helper: provider is hosted (signed in with a code); no key is read, {} is not used",
                 file.display()
             ),
             None => eprintln!(
-                "ghost-panel: provider is hosted; no key needed, sign in with the code and password from the dashboard"
+                "display-helper: provider is hosted; no key needed, sign in with the code and password from the dashboard"
             ),
         }
     } else {
@@ -688,13 +731,13 @@ fn report_env(app: &AppHandle) {
             // is a different problem from no `.env` at all — the file looks
             // right and the app still refuses.
             Some(file) if !active.has_key() => eprintln!(
-                "ghost-panel: {} exists but has no {} key; add {}",
+                "display-helper: {} exists but has no {} key; add {}",
                 file.display(),
                 label,
                 envfile::variable_for(&active.provider)
             ),
             Some(file) => eprintln!(
-                "ghost-panel: {} key loaded for {} from {}",
+                "display-helper: {} key loaded for {} from {}",
                 label,
                 providers.join(", "),
                 file.display()
@@ -703,7 +746,7 @@ fn report_env(app: &AppHandle) {
                 // Name the path the app actually checked, not a generic hint.
                 let paths = envfile::search_paths(Some(dir));
                 eprintln!(
-                    "ghost-panel: no .env found; copy .env.example to {} and add {}",
+                    "display-helper: no .env found; copy .env.example to {} and add {}",
                     paths
                         .first()
                         .map(|p| p.display().to_string())
@@ -716,7 +759,7 @@ fn report_env(app: &AppHandle) {
 
     if !stray.is_empty() {
         eprintln!(
-            "ghost-panel: {} in .env is ignored — provider is {}; set GHOST_PROVIDER=groq to call Groq directly, or delete the key (hosted needs none)",
+            "display-helper: {} in .env is ignored — provider is {}; set PANEL_PROVIDER=groq to call Groq directly, or delete the key (hosted needs none)",
             stray.join(", "),
             active.provider
         );
@@ -729,6 +772,10 @@ fn report_env(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before the builder: the first access check reads `session.json` out of the
+    // config directory, and that directory moved with the rename.
+    migrate_config_dir();
+
     tauri::Builder::default()
         .manage(ProtectionState::default())
         // Holds the last screenshot in memory for the send/debug hotkeys.
@@ -865,7 +912,14 @@ fn api_base(app: &AppHandle) -> String {
         .base_url
         .as_ref()
         .map(|(value, _)| value.clone())
-        .or_else(|| std::env::var(envfile::VAR_BASE_URL).ok());
+        // The process environment is checked under the new name first, then the
+        // pre-rename one, so a launcher script that still exports GHOST_API_BASE
+        // keeps working without the app advertising that name anywhere.
+        .or_else(|| {
+            std::env::var(envfile::VAR_BASE_URL)
+                .or_else(|_| std::env::var(envfile::VAR_BASE_URL_OLD))
+                .ok()
+        });
     gate::api_base(override_url.as_deref())
 }
 
@@ -1103,7 +1157,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &ask, &toggle, &cancel_type, &quit])?;
 
-    let mut builder = TrayIconBuilder::with_id("ghost-tray")
+    let mut builder = TrayIconBuilder::with_id("display-helper-tray")
         .tooltip("Display Helper")
         .menu(&menu)
         .show_menu_on_left_click(false)

@@ -14,14 +14,14 @@ use tauri::{
 pub const PANEL: &str = "main";
 
 /// Sent to the UI when protection changes, whichever side changed it.
-pub const EVENT_PROTECTION: &str = "ghost://protection";
+pub const EVENT_PROTECTION: &str = "panel://protection";
 
 /// View-only commands from the hotkey table. Rust owns the key registration;
 /// the webview owns what these look like, so these are pure notifications.
-pub const EVENT_TYPING: &str = "ghost://typing";
-pub const EVENT_RESET: &str = "ghost://reset-typing";
-pub const EVENT_SHORTCUTS: &str = "ghost://shortcuts";
-pub const EVENT_DIM: &str = "ghost://dim";
+pub const EVENT_TYPING: &str = "panel://typing";
+pub const EVENT_RESET: &str = "panel://reset-typing";
+pub const EVENT_SHORTCUTS: &str = "panel://shortcuts";
+pub const EVENT_DIM: &str = "panel://dim";
 
 pub fn panel(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(PANEL)

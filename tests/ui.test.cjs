@@ -139,7 +139,7 @@ const ALLOWED = {
     check('tauri: the typed question is sent', call?.args?.question === 'what is this error?', JSON.stringify(call?.args))
     check('tauri: the mode defaults to quick', call?.args?.mode === 'quick', JSON.stringify(call?.args))
 
-    emit('ghost://assist', {
+    emit('panel://assist', {
       stage: 'thinking', text: '', error: '', provider: '', model: '',
       source: 'Display 1', width: 1568, height: 882, bytes: 245000, latencyMs: 0
     })
@@ -147,7 +147,7 @@ const ALLOWED = {
     check('tauri: thinking stage is announced',
       /thinking/i.test(text(window, 'state')), text(window, 'state'))
 
-    emit('ghost://assist', {
+    emit('panel://assist', {
       stage: 'done',
       text: 'TypeError on line 4: items is undefined before the map call.',
       error: '', provider: 'openai', model: 'gpt-4.1-mini',
@@ -174,7 +174,7 @@ const ALLOWED = {
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'x' }
       }
     })
-    emit('ghost://assist', {
+    emit('panel://assist', {
       stage: 'done',
       text: '<img src=x onerror="window.__pwned=1"><script>window.__pwned=1</script>',
       error: '', provider: 'openai', model: 'm', source: 's',
@@ -200,7 +200,7 @@ const ALLOWED = {
 
     window.document.getElementById('ask').click()
     await new Promise((r) => setTimeout(r, 60))
-    emit('ghost://assist', {
+    emit('panel://assist', {
       stage: 'error',
       text: '', error: 'Add a OpenAI API key in settings (Settings button, bottom right).',
       provider: '', model: '', source: '', width: 0, height: 0, bytes: 0, latencyMs: 0
@@ -259,7 +259,7 @@ const ALLOWED = {
     const doc = window.document
 
     // Alt+H: the shortcut overlay, with the keys the user asked for.
-    emit('ghost://shortcuts', undefined)
+    emit('panel://shortcuts', undefined)
     await new Promise((r) => setTimeout(r, 60))
     check('shortcuts: Alt+H opens the overlay',
       !doc.getElementById('view-shortcuts').classList.contains('hidden'))
@@ -273,31 +273,31 @@ const ALLOWED = {
     check('shortcuts: the overlay says what Alt+/ does',
       /show \/ hide/i.test(keys), keys.slice(0, 80))
 
-    emit('ghost://shortcuts', undefined)
+    emit('panel://shortcuts', undefined)
     await new Promise((r) => setTimeout(r, 60))
     check('shortcuts: Alt+H again closes it',
       doc.getElementById('view-shortcuts').classList.contains('hidden'))
 
     // Alt+Z: dim mode.
-    emit('ghost://dim', undefined)
+    emit('panel://dim', undefined)
     await new Promise((r) => setTimeout(r, 60))
     check('dim: Alt+Z dims the panel', doc.getElementById('panel').classList.contains('dim'))
-    emit('ghost://dim', undefined)
+    emit('panel://dim', undefined)
     await new Promise((r) => setTimeout(r, 60))
     check('dim: Alt+Z again restores it', !doc.getElementById('panel').classList.contains('dim'))
 
     // Ctrl+Shift+T: typing on/off.
-    emit('ghost://typing', undefined)
+    emit('panel://typing', undefined)
     await new Promise((r) => setTimeout(r, 60))
     check('typing: Ctrl+Shift+T pauses the input', doc.getElementById('question').disabled === true)
     check('typing: the pause is announced', /paused/i.test(text(window, 'state')), text(window, 'state'))
-    emit('ghost://typing', undefined)
+    emit('panel://typing', undefined)
     await new Promise((r) => setTimeout(r, 60))
     check('typing: Ctrl+Shift+T resumes it', doc.getElementById('question').disabled === false)
 
     // Ctrl+Shift+R: reset.
     doc.getElementById('question').value = 'half-typed question'
-    emit('ghost://reset-typing', undefined)
+    emit('panel://reset-typing', undefined)
     await new Promise((r) => setTimeout(r, 60))
     check('reset: Ctrl+Shift+R clears the input', doc.getElementById('question').value === '')
     check('reset: Ctrl+Shift+R clears the answer', !/half-typed/.test(text(window, 'answer')))
@@ -326,9 +326,9 @@ const ALLOWED = {
       }
     })
 
-    emit('ghost://shortcuts', undefined)
+    emit('panel://shortcuts', undefined)
     await new Promise((r) => setTimeout(r, 60))
-    emit('ghost://focus-question', undefined)
+    emit('panel://focus-question', undefined)
     await new Promise((r) => setTimeout(r, 60))
     check('ask hotkey: panel returns to the answer view',
       !window.document.getElementById('view-answer').classList.contains('hidden'))
@@ -425,7 +425,7 @@ const ALLOWED = {
 
     // The backend reports progress; the row shows n of max.
     staged = 2
-    emit('ghost://assist', {
+    emit('panel://assist', {
       stage: 'staged', text: '', error: '', provider: '', model: '',
       source: '', width: 0, height: 0, bytes: 0, latencyMs: 0, count: 2
     })
@@ -459,7 +459,7 @@ const ALLOWED = {
     const doc = window.document
 
     // An answer arrives, so there is something to type.
-    emit('ghost://assist', {
+    emit('panel://assist', {
       stage: 'done', text: 'const x = 1\nconst y = 2', error: '', provider: 'groq',
       model: 'm', source: 's', width: 10, height: 10, bytes: 100, latencyMs: 5, count: 0
     })

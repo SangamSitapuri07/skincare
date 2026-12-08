@@ -27,16 +27,26 @@
 
 use std::path::{Path, PathBuf};
 
-/// Environment variable that selects the provider: `groq` or `gemini`.
-pub const VAR_PROVIDER: &str = "GHOST_PROVIDER";
+/// Environment variable that selects the provider: `hosted`, `groq`, `gemini`.
+///
+/// The `GHOST_` prefix is the app's old name. It is still accepted as an alias
+/// so an existing `.env` keeps working after the rename, but it is no longer
+/// what the app suggests anyone write: a file full of `GHOST_*` lines names
+/// the app to anyone who reads it.
+pub const VAR_PROVIDER: &str = "PANEL_PROVIDER";
+/// The old spelling, still read. Never advertised.
+pub const VAR_PROVIDER_OLD: &str = "GHOST_PROVIDER";
 /// Keys, checked both by bare provider name and by the conventional prefix.
 pub const VAR_GROQ_KEY: &str = "GROQ_API_KEY";
 pub const VAR_GEMINI_KEY: &str = "GEMINI_API_KEY";
 pub const VAR_OPENAI_KEY: &str = "OPENAI_API_KEY";
 pub const VAR_ANTHROPIC_KEY: &str = "ANTHROPIC_API_KEY";
-pub const VAR_MODEL: &str = "GHOST_MODEL";
-pub const VAR_BASE_URL: &str = "GHOST_BASE_URL";
-pub const VAR_PROMPT: &str = "GHOST_PROMPT";
+pub const VAR_MODEL: &str = "PANEL_MODEL";
+pub const VAR_MODEL_OLD: &str = "GHOST_MODEL";
+pub const VAR_BASE_URL: &str = "PANEL_BASE_URL";
+pub const VAR_BASE_URL_OLD: &str = "GHOST_BASE_URL";
+pub const VAR_PROMPT: &str = "PANEL_PROMPT";
+pub const VAR_PROMPT_OLD: &str = "GHOST_PROMPT";
 
 /// One parsed entry plus where it came from, so the UI can say
 /// "GROQ_API_KEY from /home/you/.config/.../.env" instead of a bare green dot.
@@ -127,7 +137,7 @@ pub fn load(app_config_dir: Option<PathBuf>) -> (EnvValues, Vec<PathBuf>) {
         let mut any = false;
 
         if values.provider.is_none() {
-            if let Some(v) = first_any(&parsed, &[VAR_PROVIDER, "PROVIDER"]) {
+            if let Some(v) = first_any(&parsed, &[VAR_PROVIDER, VAR_PROVIDER_OLD, "PROVIDER"]) {
                 values.provider = Some((v, source(VAR_PROVIDER, path)));
                 any = true;
             }
@@ -157,19 +167,19 @@ pub fn load(app_config_dir: Option<PathBuf>) -> (EnvValues, Vec<PathBuf>) {
             }
         }
         if values.model.is_none() {
-            if let Some(v) = first_any(&parsed, &[VAR_MODEL, "MODEL"]) {
+            if let Some(v) = first_any(&parsed, &[VAR_MODEL, VAR_MODEL_OLD, "MODEL"]) {
                 values.model = Some((v, source(VAR_MODEL, path)));
                 any = true;
             }
         }
         if values.base_url.is_none() {
-            if let Some(v) = first_any(&parsed, &[VAR_BASE_URL, "BASE_URL"]) {
+            if let Some(v) = first_any(&parsed, &[VAR_BASE_URL, VAR_BASE_URL_OLD, "BASE_URL"]) {
                 values.base_url = Some((v, source(VAR_BASE_URL, path)));
                 any = true;
             }
         }
         if values.prompt.is_none() {
-            if let Some(v) = first_any(&parsed, &[VAR_PROMPT, "SYSTEM_PROMPT"]) {
+            if let Some(v) = first_any(&parsed, &[VAR_PROMPT, VAR_PROMPT_OLD, "SYSTEM_PROMPT"]) {
                 values.prompt = Some((v, source(VAR_PROMPT, path)));
                 any = true;
             }
@@ -227,10 +237,20 @@ fn source(variable: &'static str, path: &Path) -> FromEnv {
     }
 }
 
+/// The value for the first *name* in `names` that the file defines.
+///
+/// Name order, not line order. `names` is a priority list — the current
+/// spelling, then the pre-rename aliases — so a file that defines both is read
+/// the way the app documents, not the way somebody happened to sort their
+/// lines. Searching line-first would make the winner depend on where the old
+/// key sits in the file, which is the kind of thing that only shows up after a
+/// rename and is miserable to debug.
 fn first_any(map: &[(String, String)], names: &[&str]) -> Option<String> {
-    for (k, v) in map {
-        if names.iter().any(|n| n.eq_ignore_ascii_case(k)) && !v.trim().is_empty() {
-            return Some(v.clone());
+    for name in names {
+        for (k, v) in map {
+            if name.eq_ignore_ascii_case(k) && !v.trim().is_empty() {
+                return Some(v.clone());
+            }
         }
     }
     None
@@ -307,10 +327,10 @@ mod tests {
 GROQ_API_KEY=gsk_abc123
 
 export GEMINI_API_KEY="AIza-quoted"
-GHOST_MODEL='qwen/qwen3.8-27b'
+PANEL_MODEL='qwen/qwen3.8-27b'
 EMPTY=
 not a pair
-GHOST_PROMPT="line one\nline two"
+PANEL_PROMPT="line one\nline two"
 "#;
         let parsed = parse(raw);
         let get = |k: &str| {
@@ -322,10 +342,64 @@ GHOST_PROMPT="line one\nline two"
 
         assert_eq!(get("GROQ_API_KEY").as_deref(), Some("gsk_abc123"));
         assert_eq!(get("GEMINI_API_KEY").as_deref(), Some("AIza-quoted"));
-        assert_eq!(get("GHOST_MODEL").as_deref(), Some("qwen/qwen3.8-27b"));
+        assert_eq!(get("PANEL_MODEL").as_deref(), Some("qwen/qwen3.8-27b"));
         assert_eq!(get("EMPTY").as_deref(), Some(""));
         assert!(get("not a pair").is_none());
-        assert_eq!(get("GHOST_PROMPT").as_deref(), Some("line one\nline two"));
+        assert_eq!(get("PANEL_PROMPT").as_deref(), Some("line one\nline two"));
+    }
+
+    /// The rename must not break a `.env` somebody already wrote.
+    ///
+    /// `GHOST_*` is the old prefix. Every one of those names is still read; the
+    /// point of the rename was that new files stop advertising the app's name,
+    /// not that existing files stop working.
+    #[test]
+    fn the_old_prefix_is_still_read() {
+        let dir = std::env::temp_dir().join(format!("panel-alias-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join(".env");
+        std::fs::write(
+            &file,
+            "GHOST_PROVIDER=groq\nGHOST_MODEL=old/model\nGHOST_BASE_URL=https://old.test\nGHOST_PROMPT=be brief\n",
+        )
+        .unwrap();
+
+        let (values, used) = load(Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(used.contains(&file), "the aliased file must count as used");
+        assert_eq!(
+            values.provider.as_ref().map(|(v, _)| v.as_str()),
+            Some("groq")
+        );
+        assert_eq!(values.model.as_ref().map(|(v, _)| v.as_str()), Some("old/model"));
+        assert_eq!(
+            values.base_url.as_ref().map(|(v, _)| v.as_str()),
+            Some("https://old.test")
+        );
+        assert_eq!(values.prompt.as_ref().map(|(v, _)| v.as_str()), Some("be brief"));
+    }
+
+    /// And the new name wins when both are present, so a half-migrated file
+    /// does not quietly keep using the old value.
+    #[test]
+    fn the_new_prefix_beats_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("panel-alias-new-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(
+            dir.join(".env"),
+            "GHOST_PROVIDER=groq\nPANEL_PROVIDER=hosted\n",
+        )
+        .unwrap();
+
+        let (values, _) = load(Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            values.provider.as_ref().map(|(v, _)| v.as_str()),
+            Some("hosted"),
+            "the new name must win"
+        );
     }
 
     #[test]
@@ -345,7 +419,7 @@ GHOST_PROMPT="line one\nline two"
 
     #[test]
     fn first_file_wins_and_later_files_do_not_override() {
-        let dir = std::env::temp_dir().join(format!("ghost-env-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("display-helper-env-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

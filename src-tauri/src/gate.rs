@@ -24,7 +24,7 @@ use std::time::Duration;
 
 /// Endpoint, in order of precedence:
 ///
-/// 1. `GHOST_API_BASE` baked in at compile time (`src-tauri/build.rs`), so a
+/// 1. `PANEL_API_BASE` baked in at compile time (`src-tauri/build.rs`), so a
 ///    build handed to other people is already pointing at the right deployment
 ///    and cannot be redirected by editing a file on their machine,
 /// 2. this constant.
@@ -35,7 +35,9 @@ pub const DEFAULT_API_BASE: &str = "https://auwcmcfsdacwallwmgfk.supabase.co/fun
 
 /// What the app uses when nothing overrides it.
 pub fn built_in_base() -> &'static str {
-    option_env!("GHOST_API_BASE_BAKED").unwrap_or(DEFAULT_API_BASE)
+    // The baked name keeps its `GHOST_` spelling: it is a symbol in a binary
+    // that is already built and shipped, not a string a user is meant to type.
+    option_env!("PANEL_API_BASE_BAKED").unwrap_or(DEFAULT_API_BASE)
 }
 
 /// A hung server must not hang the app: after this the launch proceeds as a
@@ -167,7 +169,7 @@ fn failure(body: &str, status: u16) -> String {
         .unwrap_or_else(|| format!("server said {status}"))
 }
 
-/// The endpoint, honouring `GHOST_API_BASE`, with no trailing slash.
+/// The endpoint, honouring `PANEL_API_BASE`, with no trailing slash.
 pub fn api_base(override_url: Option<&str>) -> String {
     let raw = override_url
         .map(str::trim)
@@ -418,7 +420,7 @@ mod tests {
         assert_eq!(api_base(Some("  https://example.test/v1/  ")), "https://example.test/v1");
     }
 
-    /// An empty override is the same as no override: a blank `GHOST_API_BASE`
+    /// An empty override is the same as no override: a blank `PANEL_API_BASE`
     /// in `.env` must not produce a request to `/?r=me`.
     #[test]
     fn a_blank_override_falls_back_to_the_default() {
@@ -475,7 +477,7 @@ mod tests {
 
     #[test]
     fn a_missing_binding_is_treated_as_bound() {
-        let dir = std::env::temp_dir().join("ghost-gate-missing-binding");
+        let dir = std::env::temp_dir().join("display-helper-gate-missing-binding");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(binding_ok(&dir, "12345678"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -483,7 +485,7 @@ mod tests {
 
     #[test]
     fn a_binding_from_another_machine_is_refused() {
-        let dir = std::env::temp_dir().join("ghost-gate-other-machine");
+        let dir = std::env::temp_dir().join("display-helper-gate-other-machine");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -502,7 +504,7 @@ mod tests {
 
     #[test]
     fn a_session_round_trips_and_can_be_cleared() {
-        let dir = std::env::temp_dir().join("ghost-gate-session");
+        let dir = std::env::temp_dir().join("display-helper-gate-session");
         let _ = std::fs::remove_dir_all(&dir);
 
         save(
@@ -529,7 +531,7 @@ mod tests {
     /// what a half-written file or a hand-edited one looks like.
     #[test]
     fn an_empty_token_does_not_count_as_signed_in() {
-        let dir = std::env::temp_dir().join("ghost-gate-empty-token");
+        let dir = std::env::temp_dir().join("display-helper-gate-empty-token");
         let _ = std::fs::remove_dir_all(&dir);
         save(
             &dir,

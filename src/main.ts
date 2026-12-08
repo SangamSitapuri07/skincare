@@ -192,7 +192,7 @@ async function startCapture(): Promise<void> {
     return
   }
   // The command returns as soon as the work is queued; the pipeline reports
-  // back over `ghost://assist`. If that never arrives the panel must still be
+  // back over `panel://assist`. If that never arrives the panel must still be
   // usable, so the guard is released here and re-armed by the next stage event.
   if (!stageSeen) setBusy(false)
 }

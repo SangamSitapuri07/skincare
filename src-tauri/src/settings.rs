@@ -44,7 +44,7 @@ pub struct EnvSettings {
 impl EnvSettings {
     /// The provider/key/model/prompt a request will use, given a parsed `.env`.
     ///
-    /// `GHOST_PROVIDER` names the provider; an unknown name falls back to the
+    /// `PANEL_PROVIDER` names the provider; an unknown name falls back to the
     /// default rather than failing, because a typo in a shell variable should
     /// not make the app unusable. The key is then looked up for whichever
     /// provider is in force, so switching provider needs no second edit.
@@ -55,7 +55,7 @@ impl EnvSettings {
     /// such install resolved to a provider it had no key for: the session token
     /// was never substituted, so `/chat` and `/me` were called unauthenticated
     /// and the panel showed "Not signed in" while a valid `session.json` sat on
-    /// disk. A source build that wants BYOK still sets `GHOST_PROVIDER=groq`
+    /// disk. A source build that wants BYOK still sets `PANEL_PROVIDER=groq`
     /// in `.env`; that is the case where a key is present to use.
     pub fn from_env(env: &crate::envfile::EnvValues) -> Self {
         let provider = match env.provider.as_ref() {
@@ -117,7 +117,7 @@ impl EnvSettings {
     /// Keys present in `.env` that the provider in force will not use.
     ///
     /// The common mistake is a `.env` containing only `GROQ_API_KEY=...` with no
-    /// `GHOST_PROVIDER`. The provider resolves to `hosted`, so that key is never
+    /// `PANEL_PROVIDER`. The provider resolves to `hosted`, so that key is never
     /// read — and because hosted is the server path, no key is *needed*. The
     /// file then looks like it is doing something while having no effect at
     /// all, which is worth one line at startup rather than a silent surprise.
@@ -229,7 +229,7 @@ mod tests {
             env.provider = Some((
                 provider.into(),
                 crate::envfile::FromEnv {
-                    variable: "GHOST_PROVIDER",
+                    variable: "PANEL_PROVIDER",
                     source: std::path::PathBuf::from("/app/.env"),
                 },
             ));
@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn ghost_provider_switches_without_editing_anything_else() {
+    fn provider_switches_without_editing_anything_else() {
         let mut env = env_with(None, Some("gemini"));
         env.gemini_key = Some((
             "AIza-live".into(),
@@ -281,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn junk_ghost_provider_falls_back_instead_of_breaking() {
+    fn junk_provider_falls_back_instead_of_breaking() {
         let mut env = env_with(None, Some("not-a-provider"));
         env.groq_key = Some((
             "gsk_x".into(),
@@ -381,21 +381,21 @@ mod tests {
         env.model = Some((
             "qwen/qwen3.8-27b".into(),
             crate::envfile::FromEnv {
-                variable: "GHOST_MODEL",
+                variable: "PANEL_MODEL",
                 source: std::path::PathBuf::from("/app/.env"),
             },
         ));
         env.base_url = Some((
             "https://gateway.internal/openai/v1".into(),
             crate::envfile::FromEnv {
-                variable: "GHOST_BASE_URL",
+                variable: "PANEL_BASE_URL",
                 source: std::path::PathBuf::from("/app/.env"),
             },
         ));
         env.prompt = Some((
             "answer in Hindi".into(),
             crate::envfile::FromEnv {
-                variable: "GHOST_PROMPT",
+                variable: "PANEL_PROMPT",
                 source: std::path::PathBuf::from("/app/.env"),
             },
         ));
@@ -415,7 +415,7 @@ mod tests {
         env.base_url = Some((
             "   ".into(),
             crate::envfile::FromEnv {
-                variable: "GHOST_BASE_URL",
+                variable: "PANEL_BASE_URL",
                 source: std::path::PathBuf::from("/app/.env"),
             },
         ));
@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn round_trips_through_a_temp_directory() {
-        let dir = std::env::temp_dir().join(format!("ghost-panel-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("display-helper-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let stored = StoredSettings {
@@ -474,7 +474,7 @@ mod tests {
         // Anyone upgrading has a settings.json containing a key. It must load
         // (unknown fields are ignored, not fatal) without that key being used
         // for anything: the request reads .env now.
-        let dir = std::env::temp_dir().join(format!("ghost-panel-legacy-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("display-helper-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

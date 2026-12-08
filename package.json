@@ -1,9 +1,9 @@
 {
-  "name": "ghost-panel",
+  "name": "display-helper",
   "private": true,
   "version": "0.5.0",
   "type": "module",
-  "description": "Press a hotkey: screen is captured silently, sent to an AI vision model, and the answer appears in a panel recorders cannot see",
+  "description": "Press a hotkey: screen is captured silently, sent to a vision model, and the answer appears in a panel recorders cannot see",
   "scripts": {
     "dev:web": "vite --port 1420 --strictPort",
     "build:web": "vite build",

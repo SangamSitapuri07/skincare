@@ -59,7 +59,7 @@ pub fn capture_screen(target: &str) -> Result<Shot, String> {
                 // Falling back is better than failing: the user pressed a
                 // hotkey and expects an answer. The reason is logged so a
                 // persistent failure is visible in the dev console.
-                eprintln!("ghost-panel: window capture failed ({err}); using the display");
+                eprintln!("display-helper: window capture failed ({err}); using the display");
             }
         }
     }
@@ -91,8 +91,18 @@ fn capture_front_window() -> Result<Shot, String> {
         // Skip our own panel: this runs after the panel is hidden, but the
         // handle still exists for a frame or two on some compositors.
         .filter(|w| {
+            // Both the current name and the pre-rename one: an install that was
+            // updated in place keeps its old window title until the process
+            // restarts, and capturing our own panel is the one failure here
+            // that produces a plausible-looking wrong answer instead of an
+            // error.
             !w.app_name()
-                .map(|n| n.eq_ignore_ascii_case("ghost panel") || n.eq_ignore_ascii_case("ghost-panel"))
+                .map(|n| {
+                    n.eq_ignore_ascii_case("display helper")
+                        || n.eq_ignore_ascii_case("display-helper")
+                        || n.eq_ignore_ascii_case("ghost panel")
+                        || n.eq_ignore_ascii_case("ghost-panel")
+                })
                 .unwrap_or(false)
         })
         .find(|w| w.is_focused().unwrap_or(false))

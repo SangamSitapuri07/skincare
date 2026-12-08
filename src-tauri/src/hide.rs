@@ -24,7 +24,7 @@
 //! Manager's Processes tab is derived from the executable's file description,
 //! so a neutral name there means a process list that does not read
 //! "Ghost Panel" to anyone glancing at it. The image on disk keeps its own name
-//! (`ghost-panel.exe`) — renaming that at runtime is a documented trick, not a
+//! (`display-helper.exe`) — renaming that at runtime is a documented trick, not a
 //! supported operation, and it breaks code signing and updaters.
 
 #![cfg(windows)]

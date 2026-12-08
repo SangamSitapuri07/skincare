@@ -1,6 +1,6 @@
 //! The hotkey pipeline: capture silently, ask the model, show the answer.
 //!
-//! Every step reports to the UI through `ghost://assist` events so the panel
+//! Every step reports to the UI through `panel://assist` events so the panel
 //! can show "capturing → thinking → answer" without the user wondering whether
 //! the keypress registered. Nothing here opens a window, plays a sound, or
 //! takes focus until the answer is ready to read.
@@ -16,14 +16,14 @@ use crate::providers;
 use crate::settings::{self, StoredSettings};
 
 /// Stage events for the panel.
-pub const EVENT_ASSIST: &str = "ghost://assist";
+pub const EVENT_ASSIST: &str = "panel://assist";
 
 /// Ask the UI to focus the question input.
-pub const EVENT_ASK_FOCUS: &str = "ghost://focus-question";
+pub const EVENT_ASK_FOCUS: &str = "panel://focus-question";
 
 /// Show or hide the panel. Sent by the single toggle hotkey so the same key
 /// both raises and dismisses it.
-pub const EVENT_TOGGLE: &str = "ghost://toggle-panel";
+pub const EVENT_TOGGLE: &str = "panel://toggle-panel";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,7 +107,7 @@ fn resolved_from(
 ) -> settings::Resolved {
     let (env, env_files) = envfile::load(Some(dir.clone()));
     for warning in envfile::loose_permissions(&env_files) {
-        eprintln!("ghost-panel: {warning}");
+        eprintln!("display-helper: {warning}");
     }
     settings::Resolved {
         stored,
@@ -174,7 +174,7 @@ pub fn run_with_mode(app: AppHandle, question: String, mode: providers::Mode) {
         let warning = resolved.warning.clone();
         if let Some(warning) = warning {
             // Not fatal: defaults are usable, but the user should know.
-            eprintln!("ghost-panel: {warning}");
+            eprintln!("display-helper: {warning}");
         }
 
         // Remember the question so the next hotkey press repeats the same
@@ -183,7 +183,7 @@ pub fn run_with_mode(app: AppHandle, question: String, mode: providers::Mode) {
             let mut remembered = stored.clone();
             remembered.quick_question = question.trim().to_string();
             if let Err(err) = save_settings(&app, &remembered) {
-                eprintln!("ghost-panel: could not remember the question: {err}");
+                eprintln!("display-helper: could not remember the question: {err}");
             }
         }
 

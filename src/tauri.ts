@@ -238,18 +238,18 @@ export function onProtectionChange(
   handler: (payload: ProtectionPayload) => void
 ): Promise<() => void> {
   if (!runningInTauri) return Promise.resolve(() => {})
-  return listen<ProtectionPayload>('ghost://protection', (event) => handler(event.payload))
+  return listen<ProtectionPayload>('panel://protection', (event) => handler(event.payload))
 }
 
 export function onAssist(handler: (payload: AssistEvent) => void): Promise<() => void> {
   if (!runningInTauri) return Promise.resolve(() => {})
-  return listen<AssistEvent>('ghost://assist', (event) => handler(event.payload))
+  return listen<AssistEvent>('panel://assist', (event) => handler(event.payload))
 }
 
 /** Fired by the "ask" hotkey so the panel can focus the question field. */
 export function onFocusQuestion(handler: () => void): Promise<() => void> {
   if (!runningInTauri) return Promise.resolve(() => {})
-  return listen('ghost://focus-question', () => handler())
+  return listen('panel://focus-question', () => handler())
 }
 
 /**
@@ -260,20 +260,20 @@ export function onFocusQuestion(handler: () => void): Promise<() => void> {
  */
 export function onTypingToggle(handler: () => void): Promise<() => void> {
   if (!runningInTauri) return Promise.resolve(() => {})
-  return listen('ghost://typing', () => handler())
+  return listen('panel://typing', () => handler())
 }
 
 export function onResetTyping(handler: () => void): Promise<() => void> {
   if (!runningInTauri) return Promise.resolve(() => {})
-  return listen('ghost://reset-typing', () => handler())
+  return listen('panel://reset-typing', () => handler())
 }
 
 export function onShortcutsToggle(handler: () => void): Promise<() => void> {
   if (!runningInTauri) return Promise.resolve(() => {})
-  return listen('ghost://shortcuts', () => handler())
+  return listen('panel://shortcuts', () => handler())
 }
 
 export function onDimToggle(handler: () => void): Promise<() => void> {
   if (!runningInTauri) return Promise.resolve(() => {})
-  return listen('ghost://dim', () => handler())
+  return listen('panel://dim', () => handler())
 }
