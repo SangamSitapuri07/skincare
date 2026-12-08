@@ -421,6 +421,12 @@ fn groq(
 ///
 /// The body is the OpenAI chat shape because that is what `/chat` proxies
 /// straight through to Groq — one less translation to get wrong.
+/// What the hosted relay asks Groq for when the user has not picked a model.
+///
+/// Image-capable on purpose: every request carries a screenshot, and Groq's
+/// nominated text-model replacements do not read images.
+const HOSTED_MODEL: &str = "qwen/qwen3.8-27b";
+
 /// The model to send upstream, or `None` to let the server choose.
 ///
 /// A blank model means "no opinion", not "the model called null". The field
@@ -506,9 +512,13 @@ fn hosted(
         "temperature": 0.2,
         "messages": [{ "role": "user", "content": content }]
     });
-    if let Some(model) = body_model(settings) {
-        body["model"] = serde_json::Value::String(model);
-    }
+    // Always send a real model id. The relay forwards this field untouched, and
+    // Groq rejects a request with no model at all - so "let the server decide"
+    // is only true once the server has a default. Sending the concrete id here
+    // keeps older deployments working, and the field is still the server's to
+    // override.
+    let model = body_model(settings).unwrap_or_else(|| HOSTED_MODEL.to_string());
+    body["model"] = serde_json::Value::String(model);
 
     let response = client
         .post(&url)
@@ -1164,6 +1174,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(body_model(&s), None, "whitespace is not a model name");
+    }
+
+    /// Whatever the user has, the hosted body always carries a real model.
+    ///
+    /// The relay forwards `model` untouched, so a missing or null field is a
+    /// 400 from Groq: this is the invariant that keeps that from happening,
+    /// and it has to hold for every row of the table below.
+    #[test]
+    fn the_hosted_model_is_always_a_real_id() {
+        for configured in ["", "   ", "server default", "qwen/qwen3.8-27b", "custom/model"] {
+            let s = ProviderSettings {
+                provider: "hosted".into(),
+                model: configured.into(),
+                ..Default::default()
+            };
+            let wire = body_model(&s).unwrap_or_else(|| HOSTED_MODEL.to_string());
+
+            assert!(!wire.trim().is_empty(), "{configured:?} produced an empty model");
+            assert!(!is_placeholder_model(&wire), "{configured:?} leaked the label");
+            assert!(
+                wire.contains('/'),
+                "a Groq model id is namespaced, {configured:?} gave {wire:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hosted_default_model_reads_images() {
+        // The whole feature is a screenshot; a text-only default would answer
+        // every question without looking at the screen.
+        assert_eq!(HOSTED_MODEL, "qwen/qwen3.8-27b");
+        assert_eq!(default_model("groq"), Some(HOSTED_MODEL));
     }
 
     /// The panel's display label must never reach the wire as a model id.
