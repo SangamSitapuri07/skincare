@@ -32,6 +32,11 @@ const MAC_DELAY_MS: u32 = 2;
 /// Set while a typing run is in progress, so pressing the hotkey again cancels.
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
+/// Set while typing is paused. The worker thread parks between characters
+/// instead of tearing down, so resuming continues where it stopped rather than
+/// re-typing the beginning into whatever window now has focus.
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
 /// The text waiting to be typed, and whether we are waiting for the trigger key.
 #[derive(Default)]
 pub struct Typer {
@@ -78,10 +83,33 @@ impl Typer {
         if had_something {
             CANCEL.store(true, Ordering::SeqCst);
         }
+        // A cancel has to beat a pause, or the worker stays parked forever.
+        PAUSED.store(false, Ordering::SeqCst);
         if let Ok(mut slot) = self.pending.lock() {
             *slot = None;
         }
         had_something
+    }
+
+    /// Pause a run that is in progress. Returns the new paused state.
+    ///
+    /// Typing stops at the next character boundary and stays stopped; the
+    /// already-typed text is left alone, because backspacing it would be a
+    /// destructive guess about what the user wanted.
+    pub fn pause(&self) -> bool {
+        PAUSED.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Undo `pause`. Returns the new paused state.
+    pub fn resume(&self) -> bool {
+        PAUSED.store(false, Ordering::SeqCst);
+        false
+    }
+
+    /// True while a run is parked.
+    pub fn is_paused(&self) -> bool {
+        PAUSED.load(Ordering::SeqCst)
     }
 
     /// The trigger key was pressed: type what is queued.
@@ -101,6 +129,8 @@ impl Typer {
         };
 
         CANCEL.store(false, Ordering::SeqCst);
+        // A new run must never start parked because a previous one was paused.
+        PAUSED.store(false, Ordering::SeqCst);
         type_text(&text)?;
         Ok(Some(text))
     }
@@ -142,6 +172,14 @@ fn type_text(text: &str) -> Result<(), String> {
     for (i, line) in segments.into_iter().enumerate() {
         if CANCEL.load(Ordering::SeqCst) {
             return Err("Typing cancelled.".to_string());
+        }
+        // Park here while paused, re-checking cancel each tick so the stop key
+        // still works from inside a pause instead of looking hung.
+        while PAUSED.load(Ordering::SeqCst) {
+            if CANCEL.load(Ordering::SeqCst) {
+                return Err("Typing cancelled.".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         // A blank line still needs its newline, or paragraph breaks collapse.
         if !line.is_empty() {
@@ -226,5 +264,27 @@ mod tests {
     fn triggering_without_arming_is_a_no_op() {
         let typer = Typer::default();
         assert!(typer.trigger().unwrap().is_none());
+    }
+
+    #[test]
+    fn pause_toggles_and_resume_undoes_it() {
+        let typer = Typer::default();
+        assert!(!typer.is_paused(), "a fresh typer must not start parked");
+        assert!(typer.pause());
+        assert!(typer.is_paused());
+        assert!(!typer.resume());
+        assert!(!typer.is_paused());
+    }
+
+    #[test]
+    fn cancel_releases_a_pause_so_the_worker_cannot_stay_parked() {
+        let typer = Typer::default();
+        typer.pause();
+        typer.arm("hello".into()).unwrap();
+        typer.cancel();
+        // Cancel is the escape hatch: it must win against a pause, not queue
+        // behind it, or the typing thread never exits.
+        assert!(!typer.is_paused());
+        assert!(!typer.is_armed());
     }
 }

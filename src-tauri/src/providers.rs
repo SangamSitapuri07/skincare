@@ -20,6 +20,11 @@ pub enum Mode {
     /// rather than a longer question because the instruction is the whole
     /// difference, and the user should not have to type it every time.
     DebugCode,
+    /// Explain what the screen shows in plain language. For learning: what is
+    /// this, why is it built this way, what should I understand from it.
+    Explain,
+    /// Read the visible text and give it in another language, keeping meaning.
+    Translate,
 }
 
 impl Mode {
@@ -27,7 +32,29 @@ impl Mode {
     pub fn from_id(id: &str) -> Self {
         match id {
             "debug" | "debug-code" | "DebugCode" => Mode::DebugCode,
+            "explain" | "Explain" => Mode::Explain,
+            "translate" | "Translate" => Mode::Translate,
             _ => Mode::Quick,
+        }
+    }
+
+    /// The id used in commands and the `mode` field of an event.
+    pub fn id(&self) -> &'static str {
+        match self {
+            Mode::Quick => "quick",
+            Mode::DebugCode => "debug",
+            Mode::Explain => "explain",
+            Mode::Translate => "translate",
+        }
+    }
+
+    /// Short label for the panel and the shortcuts screen.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Mode::Quick => "Quick",
+            Mode::DebugCode => "Debug code",
+            Mode::Explain => "Explain",
+            Mode::Translate => "Translate",
         }
     }
 }
@@ -227,6 +254,24 @@ fn build_prompt(question: &str, mode: &Mode, extra: &str) -> String {
              line it is on, (2) the corrected snippet, (3) one sentence on why. Skip preamble, \
              do not restate the code that is already correct, and if the code looks fine say so \
              in one line instead of inventing a problem.",
+        );
+    } else if matches!(mode, Mode::Explain) {
+        // Learning mode: the goal is understanding, not a fix. Naming the
+        // concept matters more than rewriting what is on screen.
+        prompt.push_str(
+            "You are looking at a screenshot of my screen and I am trying to learn from it. \
+             Read only what is visible. Explain, in plain language: (1) what this is and what \
+             it is doing, (2) the one idea or rule that makes it work, (3) one thing worth \
+             knowing that is not visible on screen. Assume I am a beginner and skip jargon, or \
+             define it the first time you use it. At most 8 sentences, no preamble.",
+        );
+    } else if matches!(mode, Mode::Translate) {
+        prompt.push_str(
+            "You are looking at a screenshot of my screen. Find the main block of readable \
+             text and translate it, keeping the meaning and the formatting. If I named a \
+             target language in my question, use that; otherwise translate between English \
+             and Hindi, whichever the text is not. Output the translation only, then one \
+             line naming the language you translated to.",
         );
     } else if question.trim().is_empty() {
         prompt.push_str(
@@ -772,10 +817,45 @@ mod tests {
     fn mode_ids_are_stable_for_commands_and_hotkeys() {
         assert!(matches!(Mode::from_id("debug"), Mode::DebugCode));
         assert!(matches!(Mode::from_id("debug-code"), Mode::DebugCode));
+        assert!(matches!(Mode::from_id("explain"), Mode::Explain));
+        assert!(matches!(Mode::from_id("translate"), Mode::Translate));
         // Anything unknown must stay on the default rather than erroring: a
         // stale hotkey should still produce an answer.
         assert!(matches!(Mode::from_id(""), Mode::Quick));
         assert!(matches!(Mode::from_id("whatever"), Mode::Quick));
+    }
+
+    #[test]
+    fn every_mode_round_trips_through_its_id() {
+        for mode in [Mode::Quick, Mode::DebugCode, Mode::Explain, Mode::Translate] {
+            assert!(matches!(Mode::from_id(mode.id()), _ if Mode::from_id(mode.id()).id() == mode.id()));
+            assert!(!mode.label().is_empty(), "{:?} has no label", mode.id());
+        }
+    }
+
+    #[test]
+    fn explain_asks_for_understanding_not_a_fix() {
+        let p = build_prompt("", &Mode::Explain, "");
+        assert!(p.contains("trying to learn"), "{p}");
+        assert!(p.contains("beginner"), "{p}");
+        // It must not turn into the debug prompt: no "corrected snippet" here.
+        assert!(!p.contains("corrected snippet"), "{p}");
+    }
+
+    #[test]
+    fn translate_asks_for_the_translation_only() {
+        let p = build_prompt("", &Mode::Translate, "");
+        assert!(p.contains("translate"), "{p}");
+        assert!(p.contains("English"), "{p}");
+        assert!(p.contains("Hindi"), "{p}");
+    }
+
+    #[test]
+    fn explain_and_translate_still_honour_a_typed_question() {
+        for mode in [Mode::Explain, Mode::Translate] {
+            let p = build_prompt("focus on line 4", &mode, "");
+            assert!(p.contains("My question: focus on line 4"), "{}", mode.id());
+        }
     }
 
     #[test]

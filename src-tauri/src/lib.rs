@@ -295,9 +295,18 @@ fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str
     add("CommandOrControl+Shift+D", "send");
     add("CommandOrControl+Shift+E", "debug");
 
+    // Solver modes: one key each, so the instruction is the whole difference
+    // and the user never has to type it. Same numbering as the shortcuts card.
+    add("Alt+1", "mode-quick");
+    add("Alt+2", "mode-debug");
+    add("Alt+3", "mode-explain");
+    add("Alt+4", "mode-translate");
+
     // Session controls.
     add("CommandOrControl+Shift+T", "typing");
     add("CommandOrControl+Shift+R", "reset-typing");
+    // Pause / resume a run in progress without losing the rest of the answer.
+    add("Alt+C", "pause-type");
 
     // Auto-typer: waits for one keypress, then types the last answer.
     add("CommandOrControl+Shift+Y", "type");
@@ -337,10 +346,15 @@ fn action_for(app: &AppHandle, shortcut: Shortcut) -> &'static str {
 
 fn dispatch(app: &AppHandle, action: &str) {
     match action {
-        // Fire straight away with whatever question was last used.
+        // Fire straight away with whatever question was last used, in the mode
+        // most recently picked with Alt+1..4.
         "capture" => {
             let (stored, _) = assist::load_settings(app);
-            assist::run(app.clone(), stored.quick_question);
+            let mode = app
+                .try_state::<assist::ActiveMode>()
+                .map(|m| m.get())
+                .unwrap_or_default();
+            assist::run_with_mode(app.clone(), stored.quick_question, mode);
         }
         // Stage one more frame instead of asking about it yet.
         "stage" => assist::stage_shot(app),
@@ -352,6 +366,22 @@ fn dispatch(app: &AppHandle, action: &str) {
         "debug" => {
             let (stored, _) = assist::load_settings(app);
             assist::send_staged(app, String::new(), providers::Mode::DebugCode);
+        }
+
+        // One hotkey per solver mode. The mode is remembered by the panel so the
+        // next plain capture uses it too, instead of silently reverting.
+        action @ ("mode-quick" | "mode-debug" | "mode-explain" | "mode-translate") => {
+            let mode = providers::Mode::from_id(
+                action.trim_start_matches("mode-"),
+            );
+            if let Some(state) = app.try_state::<assist::ActiveMode>() {
+                state.set(mode);
+            }
+            assist::notify(
+                app,
+                &format!("{} mode. Capture to ask.", mode.label()),
+                false,
+            );
         }
         // Arm the typer; the next keypress types the answer.
         "type" => arm_typer(app),
@@ -372,6 +402,21 @@ fn dispatch(app: &AppHandle, action: &str) {
             if let Some(typer) = app.try_state::<typer::Typer>() {
                 typer.cancel();
                 assist::notify(app, "Typing cancelled.", false);
+            }
+        }
+        // One key toggles, so a pause is never a one-way door.
+        "pause-type" => {
+            if let Some(typer) = app.try_state::<typer::Typer>() {
+                let paused = if typer.is_paused() {
+                    typer.resume()
+                } else {
+                    typer.pause()
+                };
+                assist::notify(
+                    app,
+                    if paused { "Typing paused. Alt+C to resume." } else { "Typing resumed." },
+                    false,
+                );
             }
         }
         "quit" => app.exit(0),
@@ -543,6 +588,7 @@ pub fn run() {
         .manage(assist::StagedShots::default())
         // The last answer, for the auto-typer.
         .manage(assist::LastAnswer::default())
+        .manage(assist::ActiveMode::default())
         .manage(typer::Typer::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -852,6 +898,20 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     assist::notify(app, "Typing cancelled.", false);
                 }
             }
+            "pause-type" => {
+                if let Some(typer) = app.try_state::<typer::Typer>() {
+                    let paused = if typer.is_paused() {
+                        typer.resume()
+                    } else {
+                        typer.pause()
+                    };
+                    assist::notify(
+                        app,
+                        if paused { "Typing paused. Alt+C to resume." } else { "Typing resumed." },
+                        false,
+                    );
+                }
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -891,10 +951,18 @@ mod tests {
     #[test]
     fn the_whole_hotkey_table_parses() {
         let table = hotkeys_for(&settings::StoredSettings::default());
-        // 2 rebindable + 15 fixed, minus one because the default capture
+        // 2 rebindable + 20 fixed, minus one because the default capture
         // hotkey and the fixed `Ctrl+Shift+S` entry are the same combination
         // and duplicates are dropped.
-        assert_eq!(table.len(), 16, "got: {:?}", actions());
+        assert_eq!(table.len(), 21, "got: {:?}", actions());
+    }
+
+    #[test]
+    fn the_four_solver_modes_each_have_a_key() {
+        let present = actions();
+        for expected in ["mode-quick", "mode-debug", "mode-explain", "mode-translate"] {
+            assert!(present.contains(&expected), "missing {expected} in {present:?}");
+        }
     }
 
     #[test]

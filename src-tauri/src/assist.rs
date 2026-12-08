@@ -271,6 +271,33 @@ impl LastAnswer {
     }
 }
 
+/// The solver mode the user last picked with `Alt+1..4`.
+///
+/// Kept in memory rather than `settings.json`: it is a momentary choice ("right
+/// now I am reading a bug"), not a preference. Reset to `Quick` on launch so a
+/// mode picked days ago cannot quietly change what the next capture does.
+pub struct ActiveMode(Mutex<providers::Mode>);
+
+impl Default for ActiveMode {
+    fn default() -> Self {
+        Self(Mutex::new(providers::Mode::Quick))
+    }
+}
+
+impl ActiveMode {
+    pub fn set(&self, mode: providers::Mode) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = mode;
+        }
+    }
+
+    /// The current mode. Falls back to `Quick` if the lock is poisoned, which
+    /// is the safe direction: the plain screen-reading prompt still answers.
+    pub fn get(&self) -> providers::Mode {
+        self.0.lock().map(|m| *m).unwrap_or_default()
+    }
+}
+
 /// Screenshots staged by the user, waiting to be sent together.
 ///
 /// Staging is explicit rather than "keep every capture": a capture hotkey
