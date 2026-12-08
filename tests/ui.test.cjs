@@ -1,178 +1,331 @@
 /**
- * Runs the real UI in a simulated DOM with a fake Tauri backend, so the
- * behaviour that matters is checked without a browser:
- *   1. browser mode reports honestly instead of faking protection
- *   2. clicking the toggle in browser mode surfaces an error, no fake ON state
- *   3. in Tauri mode the backend's answer drives the UI (including refusal)
- *   4. hotkey/tray events arriving from Rust update the UI
+ * Behaviour tests for the panel, run against the built bundle in a simulated
+ * DOM with a fake Tauri backend. No browser, no Rust toolchain, no API key.
  *
- * Needs jsdom (dev dependency). No browser or Rust toolchain required.
+ * The properties that matter for this app:
+ *   1. a browser preview never claims to have captured or protected anything
+ *   2. the answer pipeline renders only what the backend reports, as plain text
+ *   3. an error from the backend is shown, and the spinner always clears
+ *   4. model output is never injected as HTML
+ *   5. settings never receive an API key back from the backend
  */
 const fs = require('fs')
 const path = require('path')
 const { JSDOM } = require('jsdom')
 
-// Run from the repo root: `npm test` builds first, then runs this.
 const ROOT = path.resolve(__dirname, '..')
-const js = fs.readFileSync(path.join(ROOT, 'dist/assets/' + fs.readdirSync(path.join(ROOT, 'dist/assets')).find((f) => f.endsWith('.js'))), 'utf8')
-const css = fs.readFileSync(path.join(ROOT, 'src/style.css'), 'utf8')
+const assets = path.join(ROOT, 'dist/assets')
+const jsFile = fs.readdirSync(assets).find((f) => f.endsWith('.js'))
+const js = fs.readFileSync(path.join(assets, jsFile), 'utf8')
 
 let failures = 0
-const check = (name, cond) => {
+const check = (name, cond, detail) => {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${name}`)
-  if (!cond) failures++
+  if (!cond) {
+    failures++
+    if (detail !== undefined) console.log('       got:', detail)
+  }
 }
 
-/** Boot the bundle with a stubbed Tauri IPC layer. */
+const html = fs.readFileSync(path.join(ROOT, 'dist/index.html'), 'utf8')
+const inline = html.replace(/<script[^>]*src="[^"]*"[^>]*><\/script>/, '')
+
+const settingsFixture = (overrides = {}) => ({
+  provider: 'openai',
+  providerLabel: 'OpenAI',
+  model: 'gpt-4.1-mini',
+  baseUrl: '',
+  systemPrompt: '',
+  key: { configured: true, hint: 'abcd' },
+  defaultModel: 'gpt-4.1-mini',
+  settingsPath: '/home/u/.config/app.ghostpanel.desktop/settings.json',
+  ...overrides
+})
+
 async function boot({ tauri, invokeImpl }) {
-  const dom = new JSDOM(
-    `<!doctype html><html><body><div id="app"></div></body></html>`,
-    { runScripts: 'outside-only', pretendToBeVisual: true, url: 'http://localhost/' }
-  )
+  const dom = new JSDOM(inline, { runScripts: 'outside-only', pretendToBeVisual: true, url: 'http://localhost/' })
   const { window } = dom
-  const events = {}
   const calls = []
+  // id -> event name, so emitting an event only calls the listeners that
+  // actually subscribed to it (a real emitter does not fan out to everything).
+  const listeners = new Map()
 
-  if (tauri) window.isTauri = true // @tauri-apps/api/core checks exactly this
+  if (tauri) window.isTauri = true
 
-  window.__TAURI_INTERNALS__ = tauri
-    ? {
-        invoke: async (cmd, args) => {
-          calls.push({ cmd, args })
-          if (cmd === 'plugin:event|listen') return 1
-          if (cmd === 'plugin:event|unlisten') return null
-          return invokeImpl(cmd, args)
-        },
-        transformCallback: (cb) => {
-          const id = Math.floor(Math.random() * 1e6)
-          window['_' + id] = cb
-          return id
-        },
-        metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
-        convertFileSrc: (p) => p,
-        plugins: {},
-        runCallback: () => {}
+  window.__TAURI_INTERNALS__ = {
+    invoke: async (cmd, args) => {
+      calls.push({ cmd, args })
+      if (cmd === 'plugin:event|listen') {
+        const id = args?.handler
+        if (id !== undefined) listeners.set(id, args?.event)
+        return id ?? 1
       }
-    : undefined
-
-  // No isTauri marker => the module must report browser mode.
-  window.document.head.insertAdjacentHTML('beforeend', `<style>${css}</style>`)
-  window.eval(js)
-  await new Promise((r) => setTimeout(r, 150))
-  // Emulates Rust's app.emit(): look up the listener callback registered through
-  // the event plugin and call it with the payload.
-  const emit = (eventName, payload) => {
-    const handlers = Object.keys(window)
-      .filter((k) => k.startsWith('_'))
-      .map((k) => window[k])
-      .filter((fn) => typeof fn === 'function')
-    for (const fn of handlers) fn({ event: eventName, id: 1, payload })
+      if (cmd === 'plugin:event|unlisten') return null
+      return invokeImpl(cmd, args)
+    },
+    transformCallback: (cb) => {
+      const id = Math.floor(Math.random() * 1e6)
+      window['_' + id] = cb
+      return id
+    },
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
+    convertFileSrc: (p) => p,
+    plugins: {},
+    runCallback: () => {}
   }
+
+  window.eval(js)
+  await new Promise((r) => setTimeout(r, 200))
+
+  const emit = (eventName, payload) => {
+    for (const [id, name] of listeners) {
+      if (name !== eventName) continue
+      const fn = window['_' + id]
+      if (typeof fn === 'function') fn({ event: eventName, id, payload })
+    }
+  }
+
   return { window, calls, emit }
 }
 
-;(async () => {
-  // ---------- 1. browser mode ----------
-  {
-    const { window } = await boot({ tauri: false })
-    const support = window.document.getElementById('support').textContent
-    const pressed = window.document.getElementById('toggle').getAttribute('aria-pressed')
-    check('browser mode: says a tab is always recorded', /Browser tab/i.test(support))
-    check('browser mode: toggle starts OFF', pressed === 'false')
+const text = (window, id) => window.document.getElementById(id)?.textContent ?? ''
 
-    window.document.getElementById('toggle').click()
-    await new Promise((r) => setTimeout(r, 120))
-    const after = window.document.getElementById('support').textContent
-    check('browser mode: click reveals the truth, no fake protection', /needs the desktop app/i.test(after))
-    check(
-      'browser mode: toggle stays OFF after failed click',
-      window.document.getElementById('toggle').getAttribute('aria-pressed') === 'false'
-    )
+;(async () => {
+  // ---------- 1. browser preview ----------
+  {
+    const { window, calls } = await boot({
+      tauri: false,
+      invokeImpl: async () => null
+    })
+
+    check('browser: says capture needs the desktop app', /desktop app/i.test(text(window, 'state')),
+      text(window, 'state'))
+
+    window.document.getElementById('ask').click()
+    await new Promise((r) => setTimeout(r, 100))
+    check('browser: Ask never claims a capture happened', !/Capturing|Thinking/.test(text(window, 'state')),
+      text(window, 'state'))
+    check('browser: no capture command was sent', !calls.some((c) => c.cmd === 'capture_and_ask'))
   }
 
-  // ---------- 2. Tauri mode, backend grants protection ----------
+  // ---------- 2. full answer flow in Tauri mode ----------
   {
-    const { window, calls, emit } = await boot({
+    const { window, emit, calls } = await boot({
       tauri: true,
       invokeImpl: async (cmd) => {
-        if (cmd === 'protection_status')
-          return { enabled: true, error: null, support: 'Windows: the compositor drops this window from captures.' }
-        if (cmd === 'set_capture_protection') return false // OS turns it off
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'Windows: compositor drops this panel.' }
+        if (cmd === 'get_settings') return settingsFixture()
+        if (cmd === 'capture_and_ask') return null
         return null
       }
     })
-    check(
-      'tauri mode: initial state comes from protection_status',
-      window.document.getElementById('toggle').getAttribute('aria-pressed') === 'true'
-    )
-    check(
-      'tauri mode: platform verdict is displayed',
-      /compositor/i.test(window.document.getElementById('support').textContent)
-    )
 
-    window.document.getElementById('toggle').click()
-    await new Promise((r) => setTimeout(r, 150))
-    check(
-      'tauri mode: UI adopts the state the backend returns (false)',
-      window.document.getElementById('toggle').getAttribute('aria-pressed') === 'false'
-    )
-    const call = calls.find((c) => c.cmd === 'set_capture_protection')
-    check('tauri mode: invokes set_capture_protection with enabled:false', call?.args?.enabled === false)
+    check('tauri: protection status is reflected', text(window, 'protect').includes('✓'), text(window, 'protect'))
 
-    // A hotkey/tray toggle happening in Rust must move the UI too.
-    emit('ghost://protection', {
-      enabled: true,
-      error: null,
-      support: 'Windows: compositor exclusion active.'
+    window.document.getElementById('question').value = 'what is this error?'
+    window.document.getElementById('ask').click()
+    await new Promise((r) => setTimeout(r, 80))
+
+    const call = calls.find((c) => c.cmd === 'capture_and_ask')
+    check('tauri: the typed question is sent', call?.args?.question === 'what is this error?', JSON.stringify(call?.args))
+    check('tauri: shows that it is capturing', /Capturing/i.test(text(window, 'state')), text(window, 'state'))
+    check('tauri: Ask button is disabled while working',
+      window.document.getElementById('ask').disabled === true)
+
+    emit('ghost://assist', {
+      stage: 'thinking', text: '', error: '', provider: '', model: '',
+      source: 'Display 1', width: 1568, height: 882, bytes: 245000, latencyMs: 0
     })
-    await new Promise((r) => setTimeout(r, 120))
-    check(
-      'tauri mode: event from Rust flips the UI on',
-      window.document.getElementById('toggle').getAttribute('aria-pressed') === 'true'
-    )
-    check(
-      'tauri mode: event payload updates the support line',
-      /compositor exclusion active/i.test(window.document.getElementById('support').textContent)
-    )
+    await new Promise((r) => setTimeout(r, 60))
+    check('tauri: thinking stage reveals what was uploaded',
+      /1568×882/.test(text(window, 'meta')) && /KB/.test(text(window, 'meta')), text(window, 'meta'))
 
-    // An error payload must not be swallowed.
-    emit('ghost://protection', {
-      enabled: false,
-      error: 'the OS refused the call',
-      support: 'Windows: compositor exclusion active.'
+    emit('ghost://assist', {
+      stage: 'done',
+      text: 'TypeError on line 4: items is undefined before the map call.',
+      error: '', provider: 'openai', model: 'gpt-4.1-mini',
+      source: 'Display 1', width: 1568, height: 882, bytes: 245000, latencyMs: 2100
     })
-    await new Promise((r) => setTimeout(r, 120))
-    check(
-      'tauri mode: error event surfaces and clears the ON state',
-      window.document.getElementById('support').textContent === 'the OS refused the call' &&
-        window.document.getElementById('toggle').getAttribute('aria-pressed') === 'false'
-    )
+    await new Promise((r) => setTimeout(r, 60))
+
+    check('tauri: the answer text is shown', /items is undefined/.test(text(window, 'answer')), text(window, 'answer'))
+    check('tauri: the meta line names provider, model and time',
+      /openai/.test(text(window, 'meta')) && /2\.1 s/.test(text(window, 'meta')), text(window, 'meta'))
+    check('tauri: state returns to a success tone',
+      window.document.getElementById('state').dataset.tone === 'ok')
+    check('tauri: Ask button is usable again', window.document.getElementById('ask').disabled === false)
+    check('tauri: Copy is enabled once there is an answer',
+      window.document.getElementById('copy').disabled === false)
+    check('tauri: the question box is cleared after the answer',
+      window.document.getElementById('question').value === '')
   }
 
-  // ---------- 3. Tauri mode, backend refuses ----------
+  // ---------- 3. model output must never be HTML ----------
+  {
+    const { window, emit } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'x' }
+        if (cmd === 'get_settings') return settingsFixture()
+        return null
+      }
+    })
+    emit('ghost://assist', {
+      stage: 'done',
+      text: '<img src=x onerror="window.__pwned=1"><script>window.__pwned=1</script>',
+      error: '', provider: 'openai', model: 'm', source: 's',
+      width: 10, height: 10, bytes: 1000, latencyMs: 5
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    check('security: model output is rendered as text, not HTML',
+      window.__pwned === undefined &&
+        window.document.querySelector('#answer img') === null &&
+        window.document.querySelector('#answer script') === null)
+    check('security: the raw markup is still visible to the user',
+      text(window, 'answer').includes('<img src=x'))
+  }
+
+  // ---------- 4. provider errors ----------
+  {
+    const { window, emit } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: false, error: 'Linux: no exclusion', support: 'Linux.' }
+        if (cmd === 'get_settings') return settingsFixture({ key: { configured: false, hint: '' } })
+        return null
+      }
+    })
+
+    window.document.getElementById('ask').click()
+    await new Promise((r) => setTimeout(r, 60))
+    emit('ghost://assist', {
+      stage: 'error',
+      text: '', error: 'Add a OpenAI API key in settings (Settings button, bottom right).',
+      provider: '', model: '', source: '', width: 0, height: 0, bytes: 0, latencyMs: 0
+    })
+    await new Promise((r) => setTimeout(r, 60))
+
+    check('errors: the message is shown in the answer area',
+      /API key/i.test(text(window, 'answer')), text(window, 'answer'))
+    check('errors: the state is marked as an error',
+      window.document.getElementById('state').dataset.tone === 'error')
+    check('errors: the spinner always clears', window.document.getElementById('ask').disabled === false)
+    check('errors: Copy is disabled with no answer',
+      window.document.getElementById('copy').disabled === true)
+  }
+
+  // ---------- 5. settings ----------
+  {
+    const { window, calls } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
+        if (cmd === 'get_settings') return settingsFixture()
+        if (cmd === 'save_settings') return settingsFixture({ model: 'gpt-5.4-mini' })
+        return null
+      }
+    })
+
+    window.document.getElementById('settings-button').click()
+    await new Promise((r) => setTimeout(r, 80))
+    check('settings: provider is pre-filled', window.document.getElementById('provider').value === 'openai')
+    check('settings: the model field shows the stored model',
+      window.document.getElementById('model').value === 'gpt-4.1-mini')
+    check('settings: only a hint of the key is shown',
+      /abcd/.test(text(window, 'key-hint')), text(window, 'key-hint'))
+    check('settings: the key input starts empty',
+      window.document.getElementById('api-key').value === '')
+    check('settings: the file location is shown for auditability',
+      text(window, 'settings-path').includes('settings.json'))
+
+    // Saving without typing a key must not send one.
+    window.document.getElementById('save-settings').click()
+    await new Promise((r) => setTimeout(r, 100))
+    const save = calls.find((c) => c.cmd === 'save_settings')
+    check('settings: an untouched key field sends no key',
+      save !== undefined && save.args.patch.apiKey === undefined, JSON.stringify(save?.args))
+
+    // Typing one does.
+    window.document.getElementById('settings-button').click()
+    await new Promise((r) => setTimeout(r, 50))
+    window.document.getElementById('api-key').value = '  sk-new-key-9999  '
+    window.document.getElementById('save-settings').click()
+    await new Promise((r) => setTimeout(r, 100))
+    const save2 = [...calls].reverse().find((c) => c.cmd === 'save_settings')
+    check('settings: a typed key is trimmed and sent',
+      save2.args.patch.apiKey === 'sk-new-key-9999', JSON.stringify(save2?.args))
+
+    // Clear key uses the explicit flag.
+    window.document.getElementById('settings-button').click()
+    await new Promise((r) => setTimeout(r, 50))
+    window.document.getElementById('clear-key').click()
+    window.document.getElementById('save-settings').click()
+    await new Promise((r) => setTimeout(r, 100))
+    const save3 = [...calls].reverse().find((c) => c.cmd === 'save_settings')
+    check('settings: clearing uses clearKey rather than an empty key',
+      save3.args.patch.clearKey === true && save3.args.patch.apiKey === undefined,
+      JSON.stringify(save3?.args))
+  }
+
+  // ---------- 6. protection toggle from the panel ----------
   {
     const { window } = await boot({
       tauri: true,
-      invokeImpl: async (cmd) => {
-        if (cmd === 'protection_status') return { enabled: false, error: null, support: 'Linux: nothing exists.' }
-        if (cmd === 'set_capture_protection') throw new Error('not supported on this platform')
+      invokeImpl: async (cmd, args) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'Windows: ok' }
+        if (cmd === 'get_settings') return settingsFixture()
+        if (cmd === 'set_capture_protection') return args.enabled
         return null
       }
     })
-    window.document.getElementById('toggle').click()
-    await new Promise((r) => setTimeout(r, 150))
-    check(
-      'refusal: stays OFF so the badge never lies',
-      window.document.getElementById('toggle').getAttribute('aria-pressed') === 'false'
-    )
-    check(
-      'refusal: error text is surfaced',
-      /not supported/i.test(window.document.getElementById('support').textContent)
-    )
-    check(
-      'refusal: support text is flagged as a warning',
-      window.document.getElementById('support').classList.contains('warn')
-    )
+
+    window.document.getElementById('protect').click()
+    await new Promise((r) => setTimeout(r, 80))
+    check('protection: toggling off updates the button',
+      !text(window, 'protect').includes('✓'), text(window, 'protect'))
+
+    window.document.getElementById('protect').click()
+    await new Promise((r) => setTimeout(r, 80))
+    check('protection: toggling on restores the marker',
+      text(window, 'protect').includes('✓'), text(window, 'protect'))
+  }
+
+  // ---------- 7. ask hotkey focuses the question box ----------
+  {
+    const { window, emit } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
+        if (cmd === 'get_settings')
+          return settingsFixture({
+            captureHotkey: 'CommandOrControl+Alt+1',
+            askHotkey: 'CommandOrControl+Alt+2',
+            captureTarget: 'window',
+            quickQuestion: 'translate this'
+          })
+        return null
+      }
+    })
+
+    check('settings: the configured capture hotkey is shown, not a default',
+      window.document.getElementById('capture-hotkey').value === 'CommandOrControl+Alt+1',
+      window.document.getElementById('capture-hotkey').value)
+    check('settings: the configured ask hotkey is shown',
+      window.document.getElementById('ask-hotkey').value === 'CommandOrControl+Alt+2')
+    check('settings: the capture target is restored',
+      window.document.getElementById('target').value === 'window')
+
+    window.document.getElementById('settings-button').click()
+    await new Promise((r) => setTimeout(r, 60))
+    check('settings: opening settings shows the settings view',
+      !window.document.getElementById('view-settings').classList.contains('hidden'))
+
+    emit('ghost://focus-question', undefined)
+    await new Promise((r) => setTimeout(r, 60))
+    check('ask hotkey: panel returns to the answer view',
+      !window.document.getElementById('view-answer').classList.contains('hidden'))
+    check('ask hotkey: the question box has focus',
+      window.document.activeElement?.id === 'question', window.document.activeElement?.id)
   }
 
   console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

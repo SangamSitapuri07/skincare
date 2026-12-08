@@ -1,9 +1,9 @@
 {
   "name": "ghost-panel",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
-  "description": "Always-on-top panel that screen recorders do not capture",
+  "description": "Press a hotkey: screen is captured silently, sent to an AI vision model, and the answer appears in a panel recorders cannot see",
   "scripts": {
     "dev:web": "vite --port 1420 --strictPort",
     "build:web": "vite build",

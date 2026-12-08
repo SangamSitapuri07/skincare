@@ -1,14 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-capability",
-  "description": "Permissions for the one panel window. Deliberately narrow: no dialog, shell, fs or process access at all.",
-  "windows": ["main"],
+  "description": "Permissions for the one panel window. Hotkeys, clipboard, capture, HTTP and settings all live in Rust behind named commands, so the webview needs no plugin permissions and no fs/shell/dialog access.",
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-set-content-protected",
     "core:window:allow-set-ignore-cursor-events",
     "core:window:allow-start-dragging",
-    "core:window:allow-start-resize-dragging",
     "core:window:allow-set-size",
     "core:window:allow-set-position",
     "core:window:allow-set-focus",
@@ -18,9 +19,6 @@
     "core:window:allow-inner-size",
     "core:window:allow-outer-position",
     "core:window:allow-scale-factor",
-    "core:window:allow-is-visible",
-    "global-shortcut:allow-register",
-    "global-shortcut:allow-unregister",
-    "global-shortcut:allow-is-registered"
+    "core:window:allow-is-visible"
   ]
 }

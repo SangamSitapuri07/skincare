@@ -1,128 +1,190 @@
 # Ghost Panel
 
-A desktop toggle that makes **its own window** visible on your screen but absent
-from screen recordings, screen shares and screenshots.
+Press a hotkey on any screen: the screen is captured **with no popup, no sound,
+no window** and sent to a vision model. The answer appears in a floating panel
+that screen recorders do not capture (on Windows).
 
-Built with [Tauri 2](https://v2.tauri.app) + TypeScript + Vite.
+Built with [Tauri 2](https://v2.tauri.app) + TypeScript + Vite. Runs on your own
+API key; nothing is proxied through a server of ours.
 
-> **What this is not.** It is a privacy convenience for *your own* content, not
+```
+Ctrl/Cmd+Shift+S  ─►  capture (panel hides for 120 ms)  ─►  downscale + JPEG
+                  ─►  POST to your provider              ─►  answer in the panel
+
+Ctrl/Cmd+Shift+A  ─►  panel appears, question box focused, type then Enter
+```
+
+> **Scope, stated plainly.** This is a privacy/UX tool for your own screen, not
 > DRM and not a security boundary. A phone camera pointed at the monitor, a
-> kernel-level capture driver, or a dump of the webview's memory will still see
+> kernel-level capture driver, or reading the webview's memory still sees
 > everything. Do not use it to hide content from people you are sharing your
 > screen with — that is a consent problem, not a technical one.
 
 ---
 
-## Does it actually work?
+## What it does
 
-The short answer: **it works on Windows, mostly on older macOS, and it cannot be
-guaranteed on macOS 15+ or Linux.** The code says so in the UI rather than
-pretending.
+| | |
+| --- | --- |
+| **Silent capture** | A global hotkey grabs the display in Rust. No shutter sound, no preview window, no notification. |
+| **Panel invisible to recorders** | On Windows 10 2004+ the panel is marked `WDA_EXCLUDEFROMCAPTURE`, so OBS, Zoom, Teams, Meet, PrintScreen and the Snipping Tool show the desktop behind it — not it, and not a black box. |
+| **Your provider, your key** | OpenAI, Anthropic or Google Gemini. The key lives on your machine and is never handed to the webview. |
+| **Answer in place** | Streaming stage updates ("capturing", "thinking"), the answer, the model and latency, a Copy button, and exactly how many KB were uploaded. |
+| **Escape hatch** | `Ctrl/Cmd+Shift+G` hides the panel instantly, `Ctrl/Cmd+Shift+Space` summons it, the tray icon always brings it back. |
+
+### Provider support
+
+| Provider | Endpoint | Default model |
+| --- | --- | --- |
+| OpenAI | `POST /v1/responses` with `input_image` | `gpt-4.1-mini` |
+| Anthropic | `POST /v1/messages` with a base64 image block | `claude-sonnet-5-5` |
+| Google Gemini | `POST /v1beta/models/{model}:generateContent` with `inline_data` | `gemini-3.5-flash-lite` |
+
+Model defaults are just defaults: override the model in settings, and set a base
+URL if you go through a gateway or proxy. Model names change often, so a wrong
+one produces "pick another model in settings" rather than a silent failure.
+
+---
+
+## Does the invisibility actually work?
 
 | Platform | Mechanism | Verdict |
 | --- | --- | --- |
-| **Windows 10 2004+ / 11** | `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` | ✅ Reliable. The window is left out of the composited capture frame, so OBS, Snipping Tool, PrintScreen, Zoom, Teams, Meet and the Windows Graphics Capture APIs show the desktop *behind* it — not a black box. |
-| **Windows 7 – 10 1909** | `WDA_MONITOR` fallback | ⚠️ Works, but captures show a black rectangle where the window is. |
-| **macOS ≤ 14** | `NSWindow.sharingType = .none` | ⚠️ Blocks legacy `CGWindowList` capture. Full-screen capture and some recorders were never guaranteed. |
-| **macOS 15+ (Sequoia)** | same call, now ignored | ❌ ScreenCaptureKit (QuickTime, current Zoom/OBS/Teams) records the window anyway. Apple's position: no public API prevents capture. The call still succeeds, so the app cannot detect this — see [Compatibility](#compatibility). |
-| **Linux (X11 / Wayland)** | nothing exists | ❌ No compositor-level exclusion. Only the panic-hide hotkey helps. |
+| **Windows 10 2004+ / 11** | `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` | ✅ Reliable. The panel is absent from capture frames. |
+| **Windows 7 – 10 1909** | `WDA_MONITOR` fallback | ⚠️ Works, but captures show a black rectangle. |
+| **macOS ≤ 14** | `NSWindow.sharingType = .none` | ⚠️ Blocks legacy capture paths; full-screen capture was never guaranteed. |
+| **macOS 15+** | same call, now ignored | ❌ ScreenCaptureKit (QuickTime, current Zoom/OBS) records the panel anyway. Apple removed the effect; there is no public replacement. The app says so instead of faking a green badge. |
+| **Linux** | nothing exists | ❌ No compositor-level exclusion. The silent capture still works on X11; the panel itself is recorded. |
 
-The one technique that works **everywhere** is the panic hide: if the window is
-not on screen, it cannot be recorded. `Ctrl/Cmd + Shift + G` does exactly that,
-and the tray icon brings it back.
+**The hotkey capture is silent everywhere**, because it opens no UI at all — the
+invisibility question only applies to the answer panel sitting on screen.
 
-Why not "detect the recorder and hide then"? Because there is no supported way
-to ask the OS "is a capture running?" on Windows or macOS, attempting it means
-identifying recorders by process name (brittle, and it breaks the moment OBS
-ships an update), and the compositor flag above is strictly better where it
-exists.
+The macOS permission note matters: capturing the screen there requires Screen
+Recording permission for Ghost Panel (System Settings → Privacy & Security →
+Screen Recording). Without it the first capture fails with an explanatory
+message rather than hanging.
 
 ---
 
 ## Run it
 
 Prerequisites: [Node](https://nodejs.org) 20+, the
-[Rust toolchain](https://www.rust-lang.org/tools/install), and the platform
-deps Tauri lists in its
-[prerequisites guide](https://v2.tauri.app/start/prerequisites/) (on Windows:
-WebView2 + MSVC build tools; on Debian/Ubuntu: `libwebkit2gtk-4.1-dev`,
-`build-essential`, `libssl-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`).
+[Rust toolchain](https://www.rust-lang.org/tools/install), and the platform deps
+Tauri lists in its [prerequisites guide](https://v2.tauri.app/start/prerequisites/).
+On Linux you also need the usual WebKitGTK/X11 development packages for `xcap`.
 
 ```bash
 npm install
-npm run dev        # tauri dev — the real app
-npm run build      # tauri build — bundled installer in src-tauri/target/release/bundle
+npm run dev     # tauri dev — the real app
+npm run build   # tauri build — installer in src-tauri/target/release/bundle
 ```
 
-Frontend-only checks, no Rust needed:
+Frontend-only checks (no Rust, no API key, no browser):
 
 ```bash
-npm run check      # typecheck + build + 14 UI behaviour checks (jsdom)
-npm run preview:web  # http://localhost:1420 to look at the panel in a browser
+npm run check   # typecheck + build + 30 behaviour checks
 ```
 
-A browser tab can never hide itself from a recorder, so browser mode reports
-that honestly instead of faking the toggle.
+Rust unit tests cover the parts that are pure logic — downscaling, prompt
+building, settings merge and key redaction:
 
-### Global hotkeys
+```bash
+cd src-tauri && cargo test
+```
+
+### First run
+
+1. Open **Settings** (top right) and paste an API key for OpenAI, Anthropic or
+   Gemini.
+2. Press `Ctrl/Cmd+Shift+S` on any screen. Type a question first if you want
+   one; press Enter instead of the hotkey to send it.
+3. Read the answer in the panel, or hit **Copy**.
+
+### Hotkeys
 
 | Keys | Action |
 | --- | --- |
-| `Ctrl/Cmd + Shift + G` | Hide the panel entirely (works on every platform) |
-| `Ctrl/Cmd + Shift + P` | Toggle capture protection |
-| `Ctrl/Cmd + Shift + Space` | Bring the panel back |
-
-The tray icon offers the same actions, plus Quit. Closing the window hides it
-rather than quitting, so panic-hide is never a one-way door.
+| `Ctrl/Cmd + Shift + S` | Capture the screen and ask (configurable) |
+| `Ctrl/Cmd + Shift + A` | Bring the panel up with the question box focused, so you can type first (configurable) |
+| `Ctrl/Cmd + Shift + G` | Hide the panel entirely — works on every platform |
+| `Ctrl/Cmd + Shift + P` | Toggle panel invisibility |
+| `Ctrl/Cmd + Shift + Space` | Summon the panel |
 
 ---
 
 ## How it works
 
 ```
-src-tauri/src/lib.rs     Rust: window setup, protection toggle, hotkeys, tray
-src/main.ts              UI: toggle, honest status line, edge resize, drag
-src/tauri.ts             typed wrapper over invoke(), browser-safe
-tests/ui.test.cjs        14 checks against the built bundle with a fake backend
-src-tauri/tauri.conf.json  frameless, transparent, always-on-top, contentProtected
-src-tauri/capabilities/default.json  narrow permission allowlist
+src-tauri/src/
+  lib.rs        window setup, protection, hotkey table, tray, commands
+  assist.rs     the pipeline: hide → capture → ask → show, plus stage events
+  capture.rs    xcap capture, downscale to 1568 px, JPEG encode, base64
+  providers.rs  OpenAI / Anthropic / Gemini requests and error shaping
+  settings.rs   settings on disk, key redaction, patch merge
+  panel.rs      panel protection, drag, resize, hide-for-capture, tray helpers
+src/
+  main.ts       panels, views, answer rendering (text only), settings form
+  tauri.ts      typed command wrappers; browser mode fails honestly
+tests/
+  ui.test.cjs   30 behaviour checks against the built bundle (jsdom)
 ```
 
-Three details worth knowing before you extend it:
+Details that were deliberate, not incidental:
 
-1. **It is per top-level window.** `content_protected` applies to one window's
-   HWND/NSWindow. Any dialog or popup you add later needs its own
-   `set_content_protected(true)` call, or it will appear in recordings while the
-   main panel does not.
-2. **A successful call is not proof of protection.** Tauri 2 has no
-   `is_content_protected()` readback (Electron does), and its setter returns
-   `Ok` on *every* platform: on Linux `tao` compiles the call to a no-op, and on
-   macOS 15+ the flag is set but ScreenCaptureKit ignores it. So the app tracks
-   what it requested in `ProtectionState`, re-applies it on focus, and gates the
-   green state on `exclusion_is_real()` — a per-platform capability check
-   (Windows: yes; macOS: version < 15; Linux: no). Where exclusion is not real
-   the toggle stays OFF and shows the reason, instead of a green badge for
-   protection that does not exist.
-3. **Affinity can be dropped by hide/show.** The tray "Show panel" path re-arms
-   protection, so the window does not silently become capturable after a
-   panic hide.
+1. **The panel hides before the capture.** Otherwise the previous answer ends up
+   in the next screenshot and inside a third-party API request. It is restored in
+   every branch, including errors.
+2. **Screenshots are downscaled to a 1568 px long edge and JPEG-encoded at q82.**
+   A 4K PNG is ~5 MB per request; this is typically 150–350 KB with no accuracy
+   loss for reading text, and the panel shows the exact size uploaded.
+3. **The API key never reaches the webview.** The UI only learns whether a key is
+   configured and its last four characters. `settings.json` is written `0600` on
+   Unix.
+4. **A successful protection call is not treated as proof.** Tauri's
+   `set_content_protected` returns `Ok` on Linux (where it is a no-op) and on
+   macOS 15+ (where ScreenCaptureKit ignores it), so the green state is gated on
+   a per-platform capability check instead. Details in
+   [docs/screen-capture-protection.md](docs/screen-capture-protection.md).
+5. **The webview has no filesystem, shell or HTTP permission.** Capture, network
+   and settings all live in Rust behind named commands, and model output is
+   rendered with `textContent`, never HTML.
+6. **Protection is per window, and it is re-armed on focus.** Any dialog added
+   later needs its own `set_content_protected(true)` or it will show up in
+   recordings while the panel does not.
+
+---
+
+## Where your data goes
+
+`Ctrl/Cmd+Shift+S` uploads one downscaled JPEG of the display to the provider you
+configured, with your key, over HTTPS, together with the prompt and any standing
+instructions. Nothing is stored on disk by the app and there is no telemetry. The
+panel's meta line tells you which display was sent, its pixel size and the upload
+size before you press anything again. **Attach image** sends a file you pick
+instead of the screen.
+
+Because the screenshot is of your whole screen, anything visible on it — chat
+notifications, email, another person's window — goes to the provider too. That is
+inherent to "capture my screen and answer"; if it matters, use **Attach image**,
+or move the panel to the display you mean to share.
 
 Some recorders (notably NVIDIA Instant Replay / ShadowPlay) react to protected
-windows by stopping the recording and showing a notification. On Windows this
-app uses `WDA_EXCLUDEFROMCAPTURE`, which is the quiet option, but test against
-the recorders you care about.
+windows by stopping the recording and showing a notification. On Windows this app
+uses `WDA_EXCLUDEFROMCAPTURE`, the quiet option, but test the recorders you
+actually use.
 
 ---
 
 ## Compatibility
 
-- **Windows 10 2004 (build 19041)+** for the clean exclusion. Older builds fall
-  back to a black box.
-- Windows Remote Desktop can disable DWM compositing, which disables exclusion.
-- **macOS 15+** cannot be fixed from user space today. Use panic-hide.
-- **Linux** has no equivalent; panic-hide only.
-- Frameless windows on Linux/Wayland sometimes ignore requested positions, so
-  the edge-resize code moves the window only where the compositor allows it.
+- **Windows 10 2004 (build 19041)+** for the clean exclusion; older builds show a
+  black box. Remote Desktop can disable DWM compositing, which disables exclusion.
+- **macOS 11+** builds; invisibility only genuinely holds on macOS 14 and older.
+  Screen Recording permission is required for capture.
+- **Linux**: silent capture works on X11. Wayland does not allow it, and the app
+  says so and points you at **Attach image**.
+- Frameless positions are advisory on some Wayland compositors, so edge-resizing
+  only moves the window where the compositor allows it.
 
 ---
 

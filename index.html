@@ -6,7 +6,123 @@
     <title>Ghost Panel</title>
   </head>
   <body>
-    <div id="app"></div>
+    <main class="panel" id="panel">
+      <header class="bar" data-drag>
+        <div class="brand">
+          <span class="dot" id="dot" aria-hidden="true"></span>
+          <span>Ghost Panel</span>
+        </div>
+        <div class="bar-actions">
+          <button class="icon" id="settings-button" title="Provider, key and hotkeys">
+            Settings
+          </button>
+          <button class="icon" id="hide" title="Hide until you press the summon hotkey">
+            Hide
+          </button>
+        </div>
+      </header>
+
+      <!-- Answer view -->
+      <section class="view" id="view-answer">
+        <div class="ask-row">
+          <input
+            id="question"
+            class="ask-input"
+            type="text"
+            placeholder="Ask about your screen (Enter), or leave empty"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button class="primary" id="ask" title="Capture the screen and ask">
+            Ask
+          </button>
+        </div>
+
+        <div class="status-line">
+          <span class="state" id="state">Ready</span>
+          <span class="meta" id="meta"></span>
+        </div>
+
+        <article class="answer" id="answer" aria-live="polite">
+          <p class="placeholder">
+            Press <kbd>Ctrl</kbd><kbd>⇧</kbd><kbd>S</kbd> to capture this screen and ask.
+            Nothing pops up, and the panel stays out of recordings where the OS allows it.
+          </p>
+        </article>
+
+        <div class="answer-actions">
+          <button class="ghost" id="copy" disabled>Copy</button>
+          <button class="ghost" id="attach">Attach image</button>
+          <button class="ghost" id="protect" title="Toggle recording invisibility">
+            Invisible
+          </button>
+        </div>
+      </section>
+
+      <!-- Settings view -->
+      <section class="view hidden" id="view-settings">
+        <div class="field">
+          <label for="provider">Provider</label>
+          <select id="provider">
+            <option value="openai">OpenAI</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="gemini">Google Gemini</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="api-key">API key</label>
+          <input id="api-key" type="password" placeholder="paste key" autocomplete="off" />
+          <p class="hint" id="key-hint"></p>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="model">Model</label>
+            <input id="model" type="text" placeholder="default" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="target">Capture</label>
+            <select id="target">
+              <option value="display">Whole screen</option>
+              <option value="window">Front window</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="capture-hotkey">Capture hotkey</label>
+            <input id="capture-hotkey" type="text" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label for="ask-hotkey">Ask hotkey</label>
+            <input id="ask-hotkey" type="text" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="system-prompt">Standing instructions</label>
+          <textarea
+            id="system-prompt"
+            rows="2"
+            placeholder="e.g. answer in Hindi, be terse"
+          ></textarea>
+        </div>
+
+        <div class="settings-footer">
+          <p class="hint" id="settings-path"></p>
+          <div class="settings-buttons">
+            <button class="ghost" id="clear-key">Clear key</button>
+            <button class="primary" id="save-settings">Save</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="resize left" data-resize="left" aria-hidden="true"></div>
+      <div class="resize right" data-resize="right" aria-hidden="true"></div>
+      <p class="toast hidden" id="toast"></p>
+    </main>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

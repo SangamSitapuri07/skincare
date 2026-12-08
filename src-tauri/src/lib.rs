@@ -1,49 +1,53 @@
-//! Ghost Panel — a small always-on-top window that stays visible on your
-//! monitor but is left out of screen recordings, screen shares and
-//! screenshots.
+//! Ghost Panel — press a hotkey, the screen is captured with no popup, the
+//! image goes to a vision model, and the answer appears in a floating panel
+//! that screen recorders do not see.
 //!
-//! The mechanism differs per OS, and so does how much it can honestly promise:
+//! ## The pipeline
+//!
+//! ```text
+//! hotkey ─► hide panel (120 ms) ─► capture display ─► downscale + JPEG
+//!        ─► POST to provider ─► answer in the panel, panel restored
+//! ```
+//!
+//! The hide-before-capture step is not cosmetic: without it the screenshot
+//! contains the panel and possibly the previous answer, which would be both
+//! ugly and a needless leak of one answer into the next request.
+//!
+//! ## Capture invisibility, honestly
 //!
 //! * **Windows 10 2004+ / 11** — `SetWindowDisplayAffinity(hwnd,
-//!   WDA_EXCLUDEFROMCAPTURE)`, surfaced by Tauri as `set_content_protected`.
-//!   DWM leaves the window out of the capture frame, so recorders show the
-//!   desktop *behind* it instead of a black box. The only fully reliable
+//!   WDA_EXCLUDEFROMCAPTURE)` via Tauri's `set_content_protected`. DWM drops
+//!   the panel from capture frames, so a screen recording shows the desktop
+//!   behind it rather than a black box. This is the only fully reliable
 //!   platform.
-//! * **macOS 14 and older** — `NSWindow.sharingType = .none` (same API).
-//!   Legacy capture paths are blocked; full-screen capture was never certain.
-//! * **macOS 15+** — ScreenCaptureKit ignores `sharingType`, so QuickTime and
-//!   current Zoom/OBS still record the window. There is no public API to stop
-//!   that, so the UI says so instead of pretending the toggle worked.
-//! * **Linux** — nothing exists at the compositor level. Panic-hide is the
-//!   only honest fallback.
+//! * **macOS 14 and older** — `NSWindow.sharingType = .none` (same API). Hides
+//!   the panel from legacy capture paths.
+//! * **macOS 15+** — ScreenCaptureKit ignores that flag, so the panel *is*
+//!   recorded. There is no public API to prevent it, and the app says so
+//!   instead of pretending.
+//! * **Linux** — the Tauri call is a no-op; panic-hide is the only fallback.
 //!
-//! Two honesty notes are baked into the design:
-//!
-//! 1. Tauri has no `is_content_protected()` readback (unlike Electron), so the
-//!    app tracks the last state *it requested* and re-arms it on focus rather
-//!    than claiming a truth the OS never confirms.
-//! 2. `content_protected` is per top-level window. Anything added later —
-//!    dialogs, extra windows — needs its own call, which is why the one window
-//!    this app creates goes through `protect_window`.
+//! Note the two separate things this buys you: the *hotkey* never shows UI on
+//! screen (nothing to hide), and the *panel* is hidden from recorders where the
+//! OS allows it.
+
+mod assist;
+mod capture;
+mod panel;
+mod providers;
+mod settings;
 
 use serde::Serialize;
 use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewWindow, WindowEvent,
+    AppHandle, Manager, WebviewWindow,
 };
-use tauri_plugin_global_shortcut::{Code, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-/// The one window this app manages, declared in tauri.conf.json so the hotkeys
-/// and tray handlers can find it by label.
-const PANEL: &str = "main";
-
-/// Sent to the frontend whenever protection changes, whichever side changed it.
-const EVENT_PROTECTION: &str = "ghost://protection";
-
-/// Last state this app asked the OS for. Tauri cannot read the flag back, so
-/// this is the source of truth for what a toggle should switch *to*.
+/// Last protection state this app asked the OS for. Tauri cannot read the flag
+/// back, so this is the source of truth for what a toggle switches *to*.
 struct ProtectionState(Mutex<bool>);
 
 impl Default for ProtectionState {
@@ -53,23 +57,19 @@ impl Default for ProtectionState {
 }
 
 #[derive(Clone, Serialize)]
-struct ProtectionPayload {
-    enabled: bool,
-    /// `None` on success, the OS error string when the call failed.
-    error: Option<String>,
-    /// The platform's honest verdict, shown in the UI so nobody trusts the
-    /// toggle more than the OS does.
-    support: &'static str,
+pub struct ProtectionPayload {
+    pub enabled: bool,
+    pub error: Option<String>,
+    pub support: &'static str,
 }
 
 /// Whether this platform's `set_content_protected` call actually does
 /// something.
 ///
-/// This matters because the underlying Tauri call returns `Ok` everywhere:
-/// on Linux `tao` compiles the call to a no-op, on macOS 15+ the flag is set
-/// but ScreenCaptureKit ignores it. Reporting a bare success there would be a
-/// green badge for a protection that does not exist, so the UI is told which
-/// platform can be trusted.
+/// This matters because the underlying Tauri call returns `Ok` everywhere: on
+/// Linux `tao` compiles it to a no-op, and on macOS 15+ the flag is set but
+/// ScreenCaptureKit ignores it. Reporting a bare success there would be a green
+/// badge for protection that does not exist.
 fn exclusion_is_real() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -79,8 +79,8 @@ fn exclusion_is_real() -> bool {
     {
         // Genuine up to macOS 14. ScreenCaptureKit on 15+ ignores the flag, and
         // that is not detectable at runtime (only the recorder knows which
-        // framework it uses), so the OS version is the signal. If the version
-        // cannot be read, report "not real" rather than assume safe.
+        // framework it uses), so the OS version is the signal. If it cannot be
+        // read, report "not real" rather than assume safe.
         macos_major_version().map(|v| v < 15).unwrap_or(false)
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -89,8 +89,7 @@ fn exclusion_is_real() -> bool {
     }
 }
 
-/// Best-effort macOS major version from `sw_vers`, used only to phrase the UI.
-/// Deliberately does not pull in a crate for this.
+/// Best-effort macOS major version, used only to phrase the UI.
 #[cfg(target_os = "macos")]
 fn macos_major_version() -> Option<u32> {
     let out = std::process::Command::new("sw_vers")
@@ -102,14 +101,14 @@ fn macos_major_version() -> Option<u32> {
 }
 
 /// What this platform can actually do, in one line for the UI.
-fn support_note() -> &'static str {
+pub fn support_note() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        "Windows: the compositor drops this window from captures on Windows 10 2004 and newer. Older builds show a black box instead."
+        "Windows: the compositor drops this panel from captures on Windows 10 2004 and newer. Older builds show a black box instead."
     }
     #[cfg(target_os = "macos")]
     {
-        "macOS 14 and older: hidden from legacy capture. macOS 15 and newer: ScreenCaptureKit still records this window, so use the panic-hide hotkey."
+        "macOS 14 and older: hidden from legacy capture. macOS 15 and newer: ScreenCaptureKit still records this panel, so use the panic-hide hotkey."
     }
     #[cfg(target_os = "linux")]
     {
@@ -121,32 +120,6 @@ fn support_note() -> &'static str {
     }
 }
 
-fn panel(app: &AppHandle) -> Option<WebviewWindow> {
-    app.get_webview_window(PANEL)
-}
-
-/// Apply (or clear) capture protection on one window.
-///
-/// The Tauri call is made everywhere so the state is set even on platforms
-/// that ignore it. But a bare `Ok(())` from Tauri is not evidence of anything:
-/// on Linux the flag is never applied, and on macOS 15+ the OS ignores it while
-/// still returning success. So on platforms where exclusion is not real this
-/// returns an explanatory error instead of a false positive, and the caller
-/// keeps the toggle honest.
-fn protect_window(window: &WebviewWindow, protected: bool) -> Result<(), String> {
-    window
-        .set_content_protected(protected)
-        .map_err(|e| e.to_string())?;
-
-    // Turning protection *off* is always fine to report as done.
-    if protected && !exclusion_is_real() {
-        return Err(support_note().to_string());
-    }
-
-    Ok(())
-}
-
-/// The last state we asked for.
 fn requested(app: &AppHandle) -> bool {
     app.state::<ProtectionState>()
         .0
@@ -155,70 +128,44 @@ fn requested(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-/// Store the requested state and tell the UI about it.
 fn record(app: &AppHandle, enabled: bool, error: Option<String>) {
     if let Ok(mut state) = app.state::<ProtectionState>().0.lock() {
         *state = enabled;
     }
-    let _ = app.emit(
-        EVENT_PROTECTION,
-        ProtectionPayload {
-            enabled,
-            error,
-            support: support_note(),
-        },
-    );
+    panel::emit_protection(app, enabled, error);
 }
 
-/// Flip protection. Shared by the hotkey, the tray menu and the UI button.
+fn protect(window: &WebviewWindow, protected: bool) -> Result<(), String> {
+    window
+        .set_content_protected(protected)
+        .map_err(|e| e.to_string())?;
+    if protected && !exclusion_is_real() {
+        return Err(support_note().to_string());
+    }
+    Ok(())
+}
+
 fn toggle_protection(app: &AppHandle) {
     let next = !requested(app);
-    let Some(window) = panel(app) else {
+    let Some(window) = panel::panel(app) else {
         record(app, false, Some("panel window not found".into()));
         return;
     };
-
-    match protect_window(&window, next) {
+    match protect(&window, next) {
         Ok(()) => record(app, next, None),
-        // Keep the state we actually ended up in, so the badge cannot claim a
-        // protection the OS refused.
+        // Keep the state we actually ended up in.
         Err(err) => record(app, !next, Some(err)),
     }
 }
 
-/// Bring the panel back after panic-hide, or focus it if already visible.
-fn summon(app: &AppHandle) {
-    let Some(window) = panel(app) else { return };
-    if !window.is_visible().unwrap_or(false) {
-        let _ = window.show();
-    }
-    let _ = window.unminimize();
-    let _ = window.set_focus();
-    // Hiding and re-showing can drop the display affinity, so re-apply
-    // whatever the user last asked for.
-    if requested(app) {
-        let _ = protect_window(&window, true);
-    }
-}
-
-/// The escape hatch that works on every platform: get the window off screen
-/// entirely, so there is nothing for a recorder to see.
-fn panic_hide(app: &AppHandle) {
-    if let Some(window) = panel(app) {
-        let _ = window.hide();
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Commands callable from the webview
+// Commands
 // ---------------------------------------------------------------------------
 
-/// Turn capture protection on or off. Returns the state we end up in; on
-/// failure the previous state is kept and the error is returned.
 #[tauri::command]
 fn set_capture_protection(app: AppHandle, enabled: bool) -> Result<bool, String> {
-    let window = panel(&app).ok_or("panel window not found")?;
-    match protect_window(&window, enabled) {
+    let window = panel::panel(&app).ok_or("panel window not found")?;
+    match protect(&window, enabled) {
         Ok(()) => {
             record(&app, enabled, None);
             Ok(enabled)
@@ -231,7 +178,6 @@ fn set_capture_protection(app: AppHandle, enabled: bool) -> Result<bool, String>
     }
 }
 
-/// Last requested state plus the platform verdict, for the first render.
 #[tauri::command]
 fn protection_status(app: AppHandle) -> ProtectionPayload {
     ProtectionPayload {
@@ -241,54 +187,134 @@ fn protection_status(app: AppHandle) -> ProtectionPayload {
     }
 }
 
-/// Hide the panel completely (the hotkey escape hatch, as a button).
 #[tauri::command]
 fn hide_panel(app: AppHandle) {
-    panic_hide(&app);
+    panel::panic_hide(&app);
 }
 
-/// Let clicks fall through onto whatever is underneath, for overlay use.
-/// Whole-window only, which is all the OS offers.
 #[tauri::command]
 fn set_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
-    let window = panel(&app).ok_or("panel window not found")?;
-    window
-        .set_ignore_cursor_events(enabled)
-        .map_err(|e| e.to_string())
+    panel::set_click_through(&app, enabled)
 }
 
-/// Resize the panel to a logical size. Dragging the left edge also moves the
-/// window left by the same amount, so the opposite edge stays put and the
-/// panel behaves like a normal resizable window.
 #[tauri::command]
 fn resize_panel(app: AppHandle, width: f64, height: f64, from: String) -> Result<(), String> {
-    let window = panel(&app).ok_or("panel window not found")?;
-    let scale = window.scale_factor().map_err(|e| e.to_string())?;
-    let factor = if scale > 0.0 { scale } else { 1.0 };
-
-    let target_w = width.max(260.0);
-    let target_h = height.max(220.0);
-
-    if from == "left" {
-        let current_w = window.inner_size().map_err(|e| e.to_string())?.width as f64 / factor;
-        let delta_w = target_w - current_w;
-        let mut position = window.outer_position().map_err(|e| e.to_string())?;
-        position.x -= (delta_w * factor).round() as i32;
-        window
-            .set_position(PhysicalPosition::new(position.x, position.y))
-            .map_err(|e| e.to_string())?;
-    }
-
-    window
-        .set_size(LogicalSize::new(target_w, target_h))
-        .map_err(|e| e.to_string())
+    panel::resize(&app, width, height, &from)
 }
 
-/// Drag the window from the webview; a frameless window has no title bar.
 #[tauri::command]
 fn start_drag(app: AppHandle) -> Result<(), String> {
-    let window = panel(&app).ok_or("panel window not found")?;
-    window.start_dragging().map_err(|e| e.to_string())
+    panel::start_drag(&app)
+}
+
+/// Copy an answer to the clipboard from the Rust side, so the webview never
+/// needs clipboard permission.
+#[tauri::command]
+fn copy_answer(app: AppHandle, text: String) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    app.clipboard()
+        .write_text(text)
+        .map_err(|e| format!("cannot write to clipboard: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Hotkeys
+// ---------------------------------------------------------------------------
+
+/// Build a `Shortcut` from a stored accelerator string.
+fn shortcut_from(text: &str) -> Option<Shortcut> {
+    text.parse::<Shortcut>().ok()
+}
+
+/// The whole hotkey table, registered on startup and after settings changes.
+///
+/// Fixed actions (hide / protect / summon) plus the two user-configurable ones
+/// (screenshot-and-ask). Matching on `Code` rather than a formatted string
+/// means changing an accelerator cannot silently rewire an action.
+fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str)> {
+    let mut table = Vec::new();
+
+    if let Some(s) = shortcut_from(&stored.capture_hotkey) {
+        table.push((s, "capture"));
+    }
+    if let Some(s) = shortcut_from(&stored.ask_hotkey) {
+        table.push((s, "ask"));
+    }
+    if let Some(s) = shortcut_from("CommandOrControl+Shift+G") {
+        table.push((s, "hide"));
+    }
+    if let Some(s) = shortcut_from("CommandOrControl+Shift+P") {
+        table.push((s, "protect"));
+    }
+    if let Some(s) = shortcut_from("CommandOrControl+Shift+Space") {
+        table.push((s, "summon"));
+    }
+
+    table
+}
+
+/// Which action a pressed shortcut maps to, resolved from the current settings
+/// so an edited hotkey takes effect without re-registering handlers.
+fn action_for(app: &AppHandle, shortcut: Shortcut) -> &'static str {
+    // Fixed actions first: if a user picks a hotkey that collides with one of
+    // these, the app should not silently shadow its own anti-panic controls.
+    for (candidate, action) in hotkeys_for(&settings::StoredSettings::default()) {
+        if candidate == shortcut && action != "capture" && action != "ask" {
+            return action;
+        }
+    }
+
+    let (stored, _) = assist::load_settings(app);
+    for (candidate, action) in hotkeys_for(&stored) {
+        // `Shortcut` compares mods + key, ignoring the `repeat` flag.
+        if candidate == shortcut {
+            return action;
+        }
+    }
+    ""
+}
+
+fn dispatch(app: &AppHandle, action: &str) {
+    match action {
+        // Fire straight away with whatever question was last used.
+        "capture" => {
+            let (stored, _) = assist::load_settings(app);
+            assist::run(app.clone(), stored.quick_question);
+        }
+        // Summon the panel with the question box ready, so the user can type
+        // the question instead of always getting the default prompt.
+        "ask" => assist::focus_question(app),
+        "hide" => panel::panic_hide(app),
+        "protect" => toggle_protection(app),
+        "summon" => panel::summon(app),
+        _ => {}
+    }
+}
+
+/// Register every shortcut, replacing whatever was registered before.
+/// The handler itself is installed once on the plugin; this only manages which
+/// key combinations are grabbed, so re-arming after a settings edit is cheap.
+fn arm_hotkeys(app: &AppHandle) {
+    let manager = app.global_shortcut();
+    let _ = manager.unregister_all();
+
+    let (stored, _) = assist::load_settings(app);
+    for (shortcut, action) in hotkeys_for(&stored) {
+        if let Err(err) = manager.register(shortcut) {
+            eprintln!("ghost-panel: cannot register {action} hotkey ({shortcut}): {err}");
+        }
+    }
+}
+
+/// Save settings and immediately apply any hotkey change.
+#[tauri::command]
+fn save_settings(app: AppHandle, patch: settings::SettingsPatch) -> Result<settings::PublicSettings, String> {
+    let updated = assist::update_settings(app.clone(), patch)?;
+    arm_hotkeys(&app);
+    Ok(updated)
 }
 
 // ---------------------------------------------------------------------------
@@ -301,69 +327,37 @@ pub fn run() {
         .manage(ProtectionState::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
-                // Ctrl/Cmd+Shift+G — hide the panel entirely. Works everywhere.
-                .with_shortcut("CommandOrControl+Shift+G")
-                .expect("valid shortcut")
-                // Ctrl/Cmd+Shift+P — toggle capture protection.
-                .with_shortcut("CommandOrControl+Shift+P")
-                .expect("valid shortcut")
-                // Ctrl/Cmd+Shift+Space — summon the panel back.
-                .with_shortcut("CommandOrControl+Shift+Space")
-                .expect("valid shortcut")
                 .with_handler(|app, shortcut, event| {
                     if event.state != ShortcutState::Pressed {
                         return;
                     }
-                    // Match the physical key rather than a formatted string, so
-                    // changing the accelerator string cannot silently rewire
-                    // which action a hotkey runs.
-                    match shortcut.key {
-                        Code::Space => summon(app),
-                        Code::KeyG => panic_hide(app),
-                        Code::KeyP => toggle_protection(app),
-                        _ => {}
-                    }
+                    // `shortcut` is `&Shortcut`; `HotKey` is `Copy`.
+                    dispatch(app, action_for(app, *shortcut));
                 })
                 .build(),
         )
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let handle: AppHandle = app.handle().clone();
 
-            if let Some(window) = app.get_webview_window(PANEL) {
+            if let Some(window) = app.get_webview_window(panel::PANEL) {
                 let _ = window.set_always_on_top(true);
 
                 #[cfg(target_os = "macos")]
                 {
-                    // Float over full-screen apps and across every Space.
                     let _ = window.set_visible_on_all_workspaces(true);
                 }
 
-                // Re-apply protection after events that can drop it.
-                let w = window.clone();
                 let h = handle.clone();
-                window.on_window_event(move |event| {
-                    if matches!(event, WindowEvent::Focused(true)) && requested(&h) {
-                        let _ = protect_window(&w, true);
-                    }
-                });
-
-                // The close button should hide, not quit: quitting would leave
-                // the user with no tray icon to bring the panel back, and a
-                // window vanishing mid-recording looks like a crash.
-                let w = window.clone();
-                window.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = w.hide();
-                    }
-                });
+                panel::wire_window_events(&window, &handle, move || requested(&h));
             }
 
             build_tray(&handle)?;
+            arm_hotkeys(&handle);
 
-            // The flag is set on every platform (it is harmless where ignored),
-            // but the toggle only starts ON where exclusion actually happens.
-            if let Some(window) = app.get_webview_window(PANEL) {
+            // The flag is set on every platform (harmless where ignored), but
+            // the toggle only starts ON where exclusion actually happens.
+            if let Some(window) = app.get_webview_window(panel::PANEL) {
                 let _ = window.set_content_protected(true);
                 if exclusion_is_real() {
                     record(&handle, true, None);
@@ -381,6 +375,12 @@ pub fn run() {
             set_click_through,
             resize_panel,
             start_drag,
+            copy_answer,
+            assist::capture_and_ask,
+            assist::ask_about_file,
+            assist::get_settings,
+            save_settings,
+            assist::list_displays,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -390,16 +390,18 @@ pub fn run() {
 /// hidden — otherwise panic-hide would be a one-way door.
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show panel", true, None::<&str>)?;
-    let toggle = MenuItem::with_id(app, "toggle", "Toggle protection", true, None::<&str>)?;
+    let ask = MenuItem::with_id(app, "ask", "Ask about screen", true, None::<&str>)?;
+    let toggle = MenuItem::with_id(app, "toggle", "Toggle panel invisibility", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &toggle, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &ask, &toggle, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("ghost-tray")
         .tooltip("Ghost Panel")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => summon(app),
+            "show" => panel::summon(app),
+            "ask" => assist::run(app.clone(), String::new()),
             "toggle" => toggle_protection(app),
             "quit" => app.exit(0),
             _ => {}
@@ -411,7 +413,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                summon(tray.app_handle());
+                panel::summon(tray.app_handle());
             }
         });
 

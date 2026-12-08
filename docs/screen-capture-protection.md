@@ -1,8 +1,15 @@
 # Hiding a window from screen recorders
 
-Research notes behind Ghost Panel. Short version: there is exactly one
-supported API that does this, it works on Windows, and Apple removed its
-effect on macOS 15.
+Research notes behind Ghost Panel's "invisible panel" feature. Short version:
+there is exactly one supported API that does this, it works on Windows, and
+Apple removed its effect on macOS 15.
+
+Ghost Panel uses it in two separate ways, and it helps to keep them apart:
+
+- **The hotkey capture is silent by construction.** It renders no UI, so there
+  is nothing for a recorder to catch. This works on every platform.
+- **The answer panel is a real window on screen.** Making *that* invisible is
+  what the API below does, and where it fails the app says so.
 
 ## The APIs
 
@@ -100,6 +107,15 @@ toggle renders off with an explanation on Linux and on macOS 15+.
    because a window that is not on screen is not in any frame.
 3. A per-platform capability check that keeps the green state honest, so nobody
    trusts a "success" the OS silently ignores.
+
+## Silent capture vs invisible panel
+
+A screenshot taken with `xcap` (or any native API) does not involve a
+screenshot tool, so nothing appears on screen and nothing is announced. That is
+true everywhere. On macOS the *permission* prompt for Screen Recording appears
+exactly once, on first use, and cannot be suppressed — after that, captures are
+silent. On Wayland, silent capture is not permitted by design and the app offers
+a file picker instead.
 
 ## Testing your setup
 
