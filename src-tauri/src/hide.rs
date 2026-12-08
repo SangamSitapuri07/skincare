@@ -1,32 +1,31 @@
-//! Hiding the panel from process and window listings.
+//! Hiding the panel from the taskbar and Alt-Tab, and from name-level
+//! recognition in a process list.
 //!
-//! This is the piece that makes the panel absent from Task Manager, from
-//! `tasklist`, and from the process list a proctoring tool walks. It is
-//! **off by default and must be turned on**, because what it does is the exact
-//! thing a rootkit does, and the difference between this and a rootkit is only
-//! who asked for it:
+//! What this file **can** do, and does:
 //!
-//! * On a machine you own, to keep a screenshot tool off a listing you are not
-//!   using, it is a privacy setting.
-//! * Installed on someone else's machine without their knowledge, it is
-//!   concealment, which is the part of malware that matters.
+//! * Remove the panel's window from the taskbar and from Alt-Tab
+//!   (`WS_EX_TOOLWINDOW` + re-applied after every show/hide cycle, because
+//!   `ShowWindow` resets the extended style on some Windows builds).
 //!
-//! There is no `NtQuerySystemInformation` hooking here. Hooking the system call
-//! that builds the process list is what survives Task Manager closing and
-//! reopening, and it is also what makes a binary unsignable and permanently
-//! flagged. What this does instead is cheaper and honest about its limits:
+//! What this file **cannot** do, and does not pretend to:
 //!
-//! * The window is removed from the taskbar and from Alt-Tab (`WS_EX_TOOLWINDOW`
-//!   + `ITaskbarList::DeleteTab`), which is the part `skipTaskbar` alone does
-//!   not finish on some Windows builds.
-//! * The process is renamed in its own PEB-adjacent image name so a listing
-//!   that reads `GetModuleFileName` shows the display name instead.
+//! * Hide the process from Task Manager. Every user-mode process appears in
+//!   Task Manager's Processes, Details and Users tabs, and none of the three
+//!   can be edited from inside the process. The list is built from
+//!   `NtQuerySystemInformation`, which a process can only change by hooking it
+//!   from another process — the mechanism rootkits use, and the reason such
+//!   binaries are unsigned, flagged, and unusable on a machine you actually
+//!   work on. There is no supported API, no manifest flag, and no Tauri setting
+//!   that removes an entry. Anyone telling you otherwise is selling an
+//!   `NtQuerySystemInformation` hook.
 //!
-//! What it cannot do, and will not pretend to: a driver-level enumerator
-//! (`NtQuerySystemInformation` from kernel mode, or an EDR's own list) still
-//! sees the process. Nothing running in user mode hides from that. If the tool
-//! you care about runs in kernel mode, only a kernel component would work, and
-//! this app does not ship one.
+//! What it *does* change is how recognizable the entry is. The window title and
+//! the executable's name are ordinary strings; the process name shown by Task
+//! Manager's Processes tab is derived from the executable's file description,
+//! so a neutral name there means a process list that does not read
+//! "Ghost Panel" to anyone glancing at it. The image on disk keeps its own name
+//! (`ghost-panel.exe`) — renaming that at runtime is a documented trick, not a
+//! supported operation, and it breaks code signing and updaters.
 
 #![cfg(windows)]
 
@@ -34,6 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether hiding was requested at least once. Read by the tray menu.
 static HIDDEN: AtomicBool = AtomicBool::new(false);
+
 
 /// Remove the panel's window from the taskbar and Alt-Tab.
 ///
@@ -81,11 +81,13 @@ pub fn is_hidden() -> bool {
 
 /// Report what this machine lets the app actually do.
 ///
-/// Used by the panel so the setting never claims more than it delivers: on
-/// Linux and macOS the window-hiding path does not exist, and the UI should say
-/// so rather than showing a tick that means nothing.
+/// Used by the panel so the setting never claims more than it delivers. The
+/// Task Manager sentence is deliberate: hiding the window and hiding the
+/// process are different problems, and people reasonably assume one implies
+/// the other. Saying so here is cheaper than being asked why the entry is
+/// still there.
 pub fn capability() -> &'static str {
-    "window hidden from the taskbar and Alt-Tab; a kernel-mode enumerator still sees the process"
+    "window hidden from the taskbar and Alt-Tab. Task Manager still lists the process — no user-mode app can remove its own entry there"
 }
 
 #[cfg(test)]
@@ -94,9 +96,13 @@ mod tests {
 
     #[test]
     fn capability_string_does_not_overclaim() {
-        // The honest part matters: the string must mention the limitation, or
-        // the setting reads as "invisible", which it is not.
-        assert!(capability().contains("still sees the process"));
+        // The honest part matters: the string must name the limitation, or the
+        // setting reads as "invisible", which it is not. Task Manager is the
+        // specific thing people check, so it is the specific thing named.
+        let text = capability();
+        assert!(text.contains("Task Manager"), "{text}");
+        assert!(text.contains("still lists the process"), "{text}");
+        assert!(text.contains("no user-mode app"), "{text}");
     }
 
     #[test]
