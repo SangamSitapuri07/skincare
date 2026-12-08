@@ -37,10 +37,18 @@
           </p>
         </article>
 
+        <!-- How many screenshots are waiting to be sent together (Ctrl+Shift+M). -->
+        <div class="stage-row hidden" id="stage-row">
+          <span class="stage-count" id="stage-count"></span>
+          <button class="ghost" id="stage-clear" title="Discard staged screenshots">Clear</button>
+        </div>
+
         <div class="answer-actions">
+          <button class="ghost" id="add" title="Capture another screenshot (Ctrl+Shift+M)">+ Shot</button>
           <button class="ghost" id="copy" disabled title="Copy the answer">Copy</button>
-          <button class="ghost" id="send" title="Send the last capture (Ctrl+Shift+D)">Send</button>
+          <button class="ghost" id="send" title="Send the staged screenshots (Ctrl+Shift+D)">Send</button>
           <button class="ghost" id="debug" title="Debug visible code (Ctrl+Shift+E)">Debug</button>
+          <button class="ghost" id="type" title="Type the answer (Ctrl+Shift+Y)">Type</button>
         </div>
       </section>
 

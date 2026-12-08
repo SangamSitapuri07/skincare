@@ -14,7 +14,15 @@ export type ProtectionPayload = {
   support: string
 }
 
-export type AssistStage = 'capturing' | 'thinking' | 'done' | 'error'
+export type AssistStage =
+  | 'capturing'
+  | 'thinking'
+  | 'done'
+  | 'error'
+  /** One more frame added to the staging buffer. */
+  | 'staged'
+  /** A one-line message from Rust, not an answer. */
+  | 'notice'
 
 export type AssistEvent = {
   stage: AssistStage
@@ -27,6 +35,8 @@ export type AssistEvent = {
   height: number
   bytes: number
   latencyMs: number
+  /** How many screenshots are staged, on the `staged` stage. */
+  count: number
 }
 
 export type ProviderOption = {
@@ -146,6 +156,57 @@ export async function captureAndAsk(question = '', mode: AskMode = 'quick'): Pro
 export async function askLastShot(mode: AskMode = 'quick'): Promise<void> {
   if (!runningInTauri) requireTauri('Sending a screenshot')
   await invoke('ask_last_shot', { mode })
+}
+
+/** Stage one more screenshot without asking yet. */
+export async function captureStage(): Promise<void> {
+  if (!runningInTauri) requireTauri('Screen capture')
+  await invoke('capture_stage')
+}
+
+/** Send every staged screenshot as one request. */
+export async function sendStaged(
+  question = '',
+  mode: AskMode = 'quick'
+): Promise<void> {
+  if (!runningInTauri) requireTauri('Sending screenshots')
+  await invoke('send_staged_shots', { question, mode })
+}
+
+export type StagedPayload = { count: number; max: number }
+
+export async function stagedCount(): Promise<StagedPayload> {
+  if (!runningInTauri) return { count: 0, max: 3 }
+  try {
+    return await invoke<StagedPayload>('staged_count')
+  } catch {
+    return { count: 0, max: 3 }
+  }
+}
+
+export async function clearStaged(): Promise<number> {
+  if (!runningInTauri) return 0
+  try {
+    return await invoke<number>('clear_staged')
+  } catch {
+    return 0
+  }
+}
+
+/**
+ * Wait for the confirmation keypress, then type the last answer.
+ *
+ * Called twice: once to arm, once to fire. Cancelling is a separate command so
+ * the user is never stuck waiting for a run they no longer want.
+ */
+export async function armTyper(): Promise<number> {
+  if (!runningInTauri) requireTauri('Auto-typing')
+  return invoke<number>('arm_typer')
+}
+
+export async function cancelTyper(): Promise<void> {
+  if (!runningInTauri) return
+  await invoke('cancel_typer')
 }
 
 /** Hide the panel. Used by the close button; the toggle hotkey is in Rust. */

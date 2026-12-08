@@ -1,6 +1,6 @@
 [package]
 name = "ghost-panel"
-version = "0.4.0"
+version = "0.5.0"
 description = "Hotkey screenshot to Groq or Gemini, answered in a panel recorders cannot see"
 authors = ["SangamSitapuri07"]
 edition = "2021"
@@ -34,6 +34,14 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 reqwest = { version = "0.13", features = ["json", "blocking"] }
 base64 = "0.22"
 rfd = "0.15"
+
+# Types the answer into whatever window has focus. The Windows backend uses
+# SendInput with KEYEVENTF_UNICODE, so it is layout-independent and can produce
+# any character, including Devanagari.
+# `xdo` is the X11 backend and is the only Linux one that needs no extra
+# system libraries; the default feature set pulls in gtk/wayland crates that
+# clash with the ones Tauri already links.
+enigo = { version = "0.2", default-features = false, features = ["xdo"] }
 
 [features]
 # This feature is used for production builds or when a dev server is not specified.

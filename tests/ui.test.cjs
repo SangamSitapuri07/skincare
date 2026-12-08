@@ -285,6 +285,8 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
         if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
         if (cmd === 'get_settings') return settingsFixture()
         if (cmd === 'capture_and_ask' || cmd === 'ask_last_shot') return null
+        // Two frames are staged, so Send is a legitimate click here.
+        if (cmd === 'staged_count') return { count: 2, max: 3 }
         return null
       }
     })
@@ -335,17 +337,17 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
     check('reset: Ctrl+Shift+R clears the input', doc.getElementById('question').value === '')
     check('reset: Ctrl+Shift+R clears the answer', !/half-typed/.test(text(window, 'answer')))
 
-    // Send / Debug reuse the last capture instead of taking a new one.
+    // Send / Debug send the staged buffer instead of taking a new screenshot.
     doc.getElementById('send').click()
     await new Promise((r) => setTimeout(r, 80))
-    const send = calls.find((c) => c.cmd === 'ask_last_shot')
-    check('send: asks about the cached shot', send?.args?.mode === 'quick', JSON.stringify(send?.args))
+    const send = calls.find((c) => c.cmd === 'send_staged_shots')
+    check('send: sends the staged shots', send?.args?.mode === 'quick', JSON.stringify(send?.args))
     check('send: never takes a second screenshot',
       !calls.some((c) => c.cmd === 'capture_and_ask'))
 
     doc.getElementById('debug').click()
     await new Promise((r) => setTimeout(r, 80))
-    const debug = [...calls].reverse().find((c) => c.cmd === 'ask_last_shot')
+    const debug = [...calls].reverse().find((c) => c.cmd === 'send_staged_shots')
     check('debug: asks in debug mode', debug?.args?.mode === 'debug', JSON.stringify(debug?.args))
   }
 
@@ -614,6 +616,115 @@ const text = (window, id) => window.document.getElementById(id)?.textContent ?? 
       win.visible === false, String(win.visible))
     check('layout: still frameless, on top and excluded from capture',
       win.decorations === false && win.alwaysOnTop === true && win.contentProtected === true)
+  }
+
+  // ---------- 13. multiple screenshots ----------
+  {
+    let staged = 0
+    const { window, emit, calls } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
+        if (cmd === 'get_settings') return settingsFixture()
+        if (cmd === 'staged_count') return { count: staged, max: 3 }
+        if (cmd === 'capture_stage') return null
+        if (cmd === 'clear_staged') { const n = staged; staged = 0; return n }
+        return null
+      }
+    })
+    const doc = window.document
+
+    // Nothing staged: the row is hidden and Send is unavailable.
+    await new Promise((r) => setTimeout(r, 80))
+    check('multi: the stage row is hidden when empty',
+      doc.getElementById('stage-row').classList.contains('hidden'))
+    check('multi: Send is disabled with nothing staged',
+      doc.getElementById('send').disabled === true)
+
+    // The + Shot button stages a frame without asking.
+    doc.getElementById('add').click()
+    await new Promise((r) => setTimeout(r, 80))
+    check('multi: + Shot stages a frame', calls.some((c) => c.cmd === 'capture_stage'))
+    check('multi: staging does not call the model',
+      !calls.some((c) => c.cmd === 'send_staged_shots' || c.cmd === 'capture_and_ask'))
+
+    // The backend reports progress; the row shows n of max.
+    staged = 2
+    emit('ghost://assist', {
+      stage: 'staged', text: '', error: '', provider: '', model: '',
+      source: '', width: 0, height: 0, bytes: 0, latencyMs: 0, count: 2
+    })
+    await new Promise((r) => setTimeout(r, 80))
+    check('multi: the staged count is shown',
+      /2 of 3/.test(text(window, 'stage-count')), text(window, 'stage-count'))
+    check('multi: the stage row appears once something is staged',
+      !doc.getElementById('stage-row').classList.contains('hidden'))
+    check('multi: Send becomes available', doc.getElementById('send').disabled === false)
+
+    // Clearing empties the buffer.
+    doc.getElementById('stage-clear').click()
+    await new Promise((r) => setTimeout(r, 80))
+    check('multi: Clear discards the staged frames', calls.some((c) => c.cmd === 'clear_staged'))
+    check('multi: the row hides again',
+      doc.getElementById('stage-row').classList.contains('hidden'))
+  }
+
+  // ---------- 14. auto-typer ----------
+  {
+    let armCount = 0
+    const { window, emit, calls } = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
+        if (cmd === 'get_settings') return settingsFixture()
+        if (cmd === 'staged_count') return { count: 0, max: 3 }
+        if (cmd === 'arm_typer') { armCount++; return 42 }
+        return null
+      }
+    })
+    const doc = window.document
+
+    // An answer arrives, so there is something to type.
+    emit('ghost://assist', {
+      stage: 'done', text: 'const x = 1\nconst y = 2', error: '', provider: 'groq',
+      model: 'm', source: 's', width: 10, height: 10, bytes: 100, latencyMs: 5, count: 0
+    })
+    await new Promise((r) => setTimeout(r, 60))
+    check('typer: Type is enabled once there is an answer',
+      doc.getElementById('type').disabled === false)
+
+    doc.getElementById('type').click()
+    await new Promise((r) => setTimeout(r, 60))
+    check('typer: clicking Type arms the typer', armCount === 1)
+    check('typer: the armed state is visible on the panel',
+      doc.getElementById('panel').classList.contains('armed'))
+    check('typer: the state names the character count',
+      /42/.test(text(window, 'state')), text(window, 'state'))
+
+    // A second press fires; the marker clears.
+    doc.getElementById('type').click()
+    await new Promise((r) => setTimeout(r, 60))
+    check('typer: a second press fires rather than re-arming', armCount === 2)
+    check('typer: the armed marker clears after firing',
+      !doc.getElementById('panel').classList.contains('armed'))
+
+    // A failure must not leave the panel looking armed.
+    const failing = await boot({
+      tauri: true,
+      invokeImpl: async (cmd) => {
+        if (cmd === 'protection_status') return { enabled: true, error: null, support: 'ok' }
+        if (cmd === 'get_settings') return settingsFixture()
+        if (cmd === 'staged_count') return { count: 0, max: 3 }
+        if (cmd === 'arm_typer') throw new Error('no answer to type')
+        return null
+      }
+    })
+    failing.window.document.getElementById('type').click()
+    await new Promise((r) => setTimeout(r, 60))
+    check('typer: a failure clears the armed marker',
+      !failing.window.document.getElementById('panel').classList.contains('armed'))
+    check('typer: the failure is shown',
+      /no answer/.test(text(failing.window, 'state')), text(failing.window, 'state'))
   }
 
   console.log(failures === 0 ? '\nALL CHECKS PASSED' : `\n${failures} CHECK(S) FAILED`)

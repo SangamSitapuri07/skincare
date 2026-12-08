@@ -37,6 +37,7 @@ mod envfile;
 mod panel;
 mod providers;
 mod settings;
+mod typer;
 
 use serde::Serialize;
 use std::sync::Mutex;
@@ -262,6 +263,8 @@ fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str
 
     // Screenshot pipeline.
     add("CommandOrControl+Shift+S", "capture");
+    // Stage another frame without asking, for a multi-shot request.
+    add("CommandOrControl+Shift+M", "stage");
     add("CommandOrControl+Shift+D", "send");
     add("CommandOrControl+Shift+E", "debug");
 
@@ -269,12 +272,18 @@ fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str
     add("CommandOrControl+Shift+T", "typing");
     add("CommandOrControl+Shift+R", "reset-typing");
 
+    // Auto-typer: waits for one keypress, then types the last answer.
+    add("CommandOrControl+Shift+Y", "type");
+
     // Appearance and help.
     add("Alt+H", "shortcuts");
     add("Alt+Z", "dim");
 
     // Escape hatches.
     add("CommandOrControl+Shift+G", "hide");
+    // Cancels an armed typing run. Registered rather than hooked, so it works
+    // without the keyboard hook this app refuses to install.
+    add("CommandOrControl+Shift+X", "cancel-type");
     add("CommandOrControl+Shift+P", "protect");
     add("CommandOrControl+Shift+Space", "summon");
     add("CommandOrControl+Shift+Q", "quit");
@@ -306,9 +315,19 @@ fn dispatch(app: &AppHandle, action: &str) {
             let (stored, _) = assist::load_settings(app);
             assist::run(app.clone(), stored.quick_question);
         }
-        // Re-ask about the pixels already captured, no second screenshot.
-        "send" => assist::ask_last(app, providers::Mode::Quick),
-        "debug" => assist::ask_last(app, providers::Mode::DebugCode),
+        // Stage one more frame instead of asking about it yet.
+        "stage" => assist::stage_shot(app),
+        // Send everything staged (or the last shot) in one request.
+        "send" => {
+            let (stored, _) = assist::load_settings(app);
+            assist::send_staged(app, stored.quick_question, providers::Mode::Quick);
+        }
+        "debug" => {
+            let (stored, _) = assist::load_settings(app);
+            assist::send_staged(app, String::new(), providers::Mode::DebugCode);
+        }
+        // Arm the typer; the next keypress types the answer.
+        "type" => arm_typer(app),
         // Summon the panel with the question box ready, so the user can type
         // the question instead of always getting the default prompt.
         "ask" => assist::focus_question(app),
@@ -322,6 +341,12 @@ fn dispatch(app: &AppHandle, action: &str) {
         "hide" => panel::panic_hide(app),
         "protect" => toggle_protection(app),
         "summon" => panel::summon(app),
+        "cancel-type" => {
+            if let Some(typer) = app.try_state::<typer::Typer>() {
+                typer.cancel();
+                assist::notify(app, "Typing cancelled.", false);
+            }
+        }
         "quit" => app.exit(0),
         _ => {}
     }
@@ -344,6 +369,60 @@ fn toggle_panel(app: &AppHandle) {
 fn emit_only(app: &AppHandle, event: &str) {
     use tauri::Emitter;
     let _ = app.emit(event, ());
+}
+
+/// Arm the auto-typer, or type if it is already armed.
+///
+/// The same hotkey is both halves on purpose. Catching "any key" globally needs
+/// a `WH_KEYBOARD_LL` hook, which is the exact mechanism anti-cheat and
+/// keylogger detection look for — shipping one would defeat the point of the
+/// rest of this app. Pressing the hotkey twice gives the same guarantee (a
+/// deliberate second action, cancelling available in between) with only
+/// `RegisterHotKey`.
+fn arm_typer(app: &AppHandle) {
+    let Some(typer) = app.try_state::<typer::Typer>() else {
+        return;
+    };
+
+    // Second press while armed: go.
+    if typer.is_armed() {
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            let typer = match app_handle.try_state::<typer::Typer>() {
+                Some(t) => t,
+                None => return,
+            };
+            // A moment for the user's focus change to land before the first
+            // keystroke is synthesised.
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            match typer.trigger() {
+                Ok(Some(text)) => {
+                    let chars = text.chars().count();
+                    assist::notify(&app_handle, &format!("Typed {chars} characters."), false);
+                }
+                Ok(None) => {}
+                Err(err) => assist::notify(&app_handle, &err, true),
+            }
+        });
+        return;
+    }
+
+    let Some(state) = app.try_state::<assist::LastAnswer>() else {
+        return;
+    };
+    if state.get().trim().is_empty() {
+        assist::notify(app, "No answer to type yet.", true);
+        return;
+    }
+
+    match typer.arm(state.get()) {
+        Ok(chars) => assist::notify(
+            app,
+            &format!("Armed: {chars} characters. Focus the target window, press the hotkey again. Esc cancels."),
+            false,
+        ),
+        Err(err) => assist::notify(app, &err, true),
+    }
 }
 
 /// Register every shortcut, replacing whatever was registered before.
@@ -420,6 +499,11 @@ pub fn run() {
         .manage(ProtectionState::default())
         // Holds the last screenshot in memory for the send/debug hotkeys.
         .manage(assist::LastShot::default())
+        // Screenshots staged for a multi-image request.
+        .manage(assist::StagedShots::default())
+        // The last answer, for the auto-typer.
+        .manage(assist::LastAnswer::default())
+        .manage(typer::Typer::default())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -477,6 +561,12 @@ pub fn run() {
             copy_answer,
             assist::capture_and_ask,
             assist::ask_last_shot,
+            assist::capture_stage,
+            assist::send_staged_shots,
+            assist::staged_count,
+            assist::clear_staged,
+            assist::arm_typer,
+            assist::cancel_typer,
             assist::ask_about_file,
             assist::get_settings,
             assist::reload_env,
@@ -493,8 +583,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show panel", true, None::<&str>)?;
     let ask = MenuItem::with_id(app, "ask", "Ask about screen", true, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "Toggle panel invisibility", true, None::<&str>)?;
+    // Reachable while the panel is hidden, including a run in progress.
+    let cancel_type = MenuItem::with_id(app, "cancel-type", "Cancel typing", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &ask, &toggle, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &ask, &toggle, &cancel_type, &quit])?;
 
     let mut builder = TrayIconBuilder::with_id("ghost-tray")
         .tooltip("Ghost Panel")
@@ -504,6 +596,12 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             "show" => panel::summon(app),
             "ask" => assist::run(app.clone(), String::new()),
             "toggle" => toggle_protection(app),
+            "cancel-type" => {
+                if let Some(typer) = app.try_state::<typer::Typer>() {
+                    typer.cancel();
+                    assist::notify(app, "Typing cancelled.", false);
+                }
+            }
             "quit" => app.exit(0),
             _ => {}
         })
@@ -543,9 +641,10 @@ mod tests {
     #[test]
     fn the_whole_hotkey_table_parses() {
         let table = hotkeys_for(&settings::StoredSettings::default());
-        // The default capture hotkey is also listed as a fixed entry, and
-        // duplicates are dropped, so 2 + 12 - 1.
-        assert_eq!(table.len(), 13, "got: {:?}", actions());
+        // 2 rebindable + 15 fixed, minus one because the default capture
+        // hotkey and the fixed `Ctrl+Shift+S` entry are the same combination
+        // and duplicates are dropped.
+        assert_eq!(table.len(), 16, "got: {:?}", actions());
     }
 
     #[test]
@@ -561,6 +660,9 @@ mod tests {
             "dim",
             "quit",
             "toggle",
+            "stage",
+            "type",
+            "cancel-type",
         ] {
             assert!(present.contains(&expected), "{expected} is missing: {present:?}");
         }

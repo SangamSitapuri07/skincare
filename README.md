@@ -163,7 +163,7 @@ npm run build   # tauri build — installer in src-tauri/target/release/bundle
 Frontend-only checks (no Rust, no API key, no browser):
 
 ```bash
-npm run check   # typecheck + build + 84 behaviour checks
+npm run check   # typecheck + build + 101 behaviour checks
 ```
 
 Rust unit tests cover the parts that are pure logic — downscaling, prompt
@@ -192,6 +192,9 @@ same key dismisses it.
 | `Ctrl/Cmd + Shift + S` | Capture the screen and ask (rebindable) |
 | `Ctrl/Cmd + Shift + D` | Send the last capture to the AI — no second screenshot |
 | `Ctrl/Cmd + Shift + E` | Debug the code on screen: bug, line, corrected snippet |
+| `Ctrl/Cmd + Shift + M` | Stage another screenshot, up to 3, without asking yet |
+| `Ctrl/Cmd + Shift + Y` | Auto-type the answer: arms, press again to type |
+| `Ctrl/Cmd + Shift + X` | Cancel a pending or in-progress typing run |
 | `Ctrl/Cmd + Shift + T` | Start / pause typing into the question box |
 | `Ctrl/Cmd + Shift + R` | Reset the question box and the answer |
 | `Alt + H` | The shortcut list, in the panel |
@@ -202,11 +205,53 @@ same key dismisses it.
 | `Ctrl/Cmd + Shift + P` | Toggle recording invisibility |
 | `Ctrl/Cmd + Shift + Space` | Summon the panel |
 
-`Ctrl+Shift+D` and `Ctrl+Shift+E` reuse the screenshot you already took rather
-than capturing again. That is deliberate: if you looked at a frame and decided
-to ask something else about it, sending a *new* frame would answer a different
-question than the one you were looking at. Nothing is cached to disk — the last
-frame lives in memory only, and only until the app exits.
+`Ctrl+Shift+D` and `Ctrl+Shift+E` send what you have staged rather than
+capturing again. That is deliberate: if you looked at a frame and decided to ask
+something else about it, sending a *new* frame would answer a different question
+than the one you were looking at. Nothing is cached to disk — staged frames live
+in memory only, and only until the app exits.
+
+### Several screenshots in one question
+
+Some questions need more than one frame: the chat on one window, the code in
+another, the error in a third. Press `Ctrl+Shift+M` to stage a frame without
+asking. The panel shows `2 of 3 screenshots staged`. Press `Ctrl+Shift+D` to
+send them all in a single request, or `Ctrl+Shift+E` to send them to the debug
+prompt.
+
+The limit is **3**, because that is Groq's ceiling for vision requests and it is
+the tightest of the four providers. The app refuses to stage a fourth rather than
+silently dropping it, and trims to the first three before sending if the buffer
+somehow exceeds that.
+
+Staging is explicit, not automatic. A normal `Ctrl+Shift+S` does not add to the
+buffer — otherwise every capture during ordinary use would quietly become part
+of your next request.
+
+### Auto-typing the answer
+
+`Ctrl+Shift+Y` arms the typer: **nothing is typed yet**. Focus the window you
+want the text in, then press `Ctrl+Shift+Y` again and it types. `Ctrl+Shift+X`
+or the tray menu cancels, including mid-run. The panel draws a border while
+armed so the state is obvious.
+
+Why two presses and not "press any key": catching an arbitrary keypress
+system-wide needs a `WH_KEYBOARD_LL` hook, which is the exact mechanism
+anti-cheat and keylogger detection look for. Installing one would undo the point
+of the rest of this app. The hotkey is registered with `RegisterHotKey`, which
+does not hook anything — and it still gives the guarantee that matters: nothing
+is typed until you deliberately ask for it.
+
+Three limits worth knowing:
+
+| Limit | Why |
+| --- | --- |
+| It types, it does not paste | Synthetic keystrokes go to whatever window has focus. Anything that filters injected input will ignore it; there is no API that pastes into arbitrary apps. |
+| Newlines are sent as real `Return` presses | enigo's `text()` stops at the first `\n` and drops the rest, so the answer is sent line by line. The final line has no trailing `Return`, so the app never submits on your behalf. |
+| Control characters are stripped | A stray `ESC` from a model answer must not reach a terminal. `\n` and `\t` are the only control characters kept. |
+
+The ceiling is 20,000 characters — long enough for any real answer, small enough
+that a misfire into the wrong window cannot paste a novel into a chat box.
 
 ### A note on `Alt` hotkeys
 
@@ -237,6 +282,7 @@ src-tauri/src/
   assist.rs     the pipeline: hide → capture → ask → show, plus stage events
   capture.rs    xcap capture (WGC on Windows), downscale, JPEG encode, base64
   envfile.rs    `.env` parsing, lookup order, which key belongs to which provider
+  typer.rs      types the answer into the focused window, line by line
   providers.rs  Groq / Gemini / OpenAI / Anthropic requests and error shaping
   settings.rs   settings.json, the .env layer over it, key redaction, patch merge
   panel.rs      panel protection, drag, resize, hide-for-capture, tray helpers
@@ -244,7 +290,7 @@ src/
   main.ts       panels, views, answer rendering (text only), settings form
   tauri.ts      typed command wrappers; browser mode fails honestly
 tests/
-  ui.test.cjs   84 behaviour checks against the built bundle (jsdom)
+  ui.test.cjs   101 behaviour checks against the built bundle (jsdom)
 ```
 
 Details that were deliberate, not incidental:

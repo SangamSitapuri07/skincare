@@ -1,7 +1,11 @@
 import './style.css'
 import {
-  askLastShot,
+  armTyper,
   captureAndAsk,
+  captureStage,
+  clearStaged,
+  sendStaged,
+  stagedCount,
   copyAnswer,
   getSettings,
   hidePanel,
@@ -38,6 +42,11 @@ const askButton = $<HTMLButtonElement>('ask')
 const copyButton = $<HTMLButtonElement>('copy')
 const sendButton = $<HTMLButtonElement>('send')
 const debugButton = $<HTMLButtonElement>('debug')
+const typeButton = $<HTMLButtonElement>('type')
+const stageRow = $<HTMLElement>('stage-row')
+const stageCount = $<HTMLElement>('stage-count')
+const stageClear = $<HTMLButtonElement>('stage-clear')
+const addButton = $<HTMLButtonElement>('add')
 const hideButton = $<HTMLButtonElement>('hide')
 const settingsButton = $<HTMLButtonElement>('settings-button')
 const shortcutsButton = $<HTMLButtonElement>('shortcuts-button')
@@ -75,8 +84,11 @@ const saveSettingsButton = $<HTMLButtonElement>('save-settings')
 const SHORTCUTS: Array<{ keys: string; what: string }> = [
   { keys: 'Alt + /', what: 'Show / hide this panel' },
   { keys: 'Ctrl + Shift + S', what: 'Capture the screen and ask' },
-  { keys: 'Ctrl + Shift + D', what: 'Send the last capture to the AI' },
+  { keys: 'Ctrl + Shift + D', what: 'Send the staged screenshots to the AI' },
   { keys: 'Ctrl + Shift + E', what: 'Debug the code on screen' },
+  { keys: 'Ctrl + Shift + M', what: 'Stage another screenshot (up to 3)' },
+  { keys: 'Ctrl + Shift + Y', what: 'Type the answer into the focused window' },
+  { keys: 'Ctrl + Shift + X', what: 'Cancel typing' },
   { keys: 'Ctrl + Shift + T', what: 'Start / pause typing' },
   { keys: 'Ctrl + Shift + R', what: 'Reset the question box' },
   { keys: 'Alt + H', what: 'These shortcuts' },
@@ -137,13 +149,28 @@ function setState(text: string, tone: 'idle' | 'working' | 'error' = 'idle'): vo
   state.dataset['tone'] = tone
 }
 
+/** Repaint the "n of 3 staged" row, hiding it when nothing is staged. */
+async function refreshStaged(): Promise<void> {
+  // A backend that predates staging (or a test double) returns nothing; treat
+  // that as "nothing staged" rather than throwing inside a render path.
+  const payload = (await stagedCount()) ?? { count: 0, max: 3 }
+  const count = payload.count ?? 0
+  const max = payload.max ?? 3
+  stageRow.classList.toggle('hidden', count === 0)
+  stageCount.textContent =
+    count === 1 ? '1 screenshot staged' : `${count} of ${max} screenshots staged`
+  sendButton.disabled = busy || count === 0
+}
+
 function setBusy(next: boolean): void {
   busy = next
   askButton.disabled = next
   askButton.textContent = next ? '…' : 'Go'
   question.disabled = next || typingPaused
-  sendButton.disabled = next
   debugButton.disabled = next
+  typeButton.disabled = next
+  // Send is driven by what is staged; re-evaluate rather than force it.
+  void refreshStaged()
 }
 
 // ---------------------------------------------------------------------------
@@ -172,6 +199,23 @@ async function startCapture(): Promise<void> {
   if (!stageSeen) setBusy(false)
 }
 
+/** Capture another frame into the staging buffer, without asking yet. */
+async function stageOne(): Promise<void> {
+  if (busy) return
+  if (!runningInTauri) {
+    toast('Needs the desktop app.', 'error')
+    return
+  }
+  setBusy(true)
+  setState('Capturing…', 'working')
+  try {
+    await captureStage()
+  } catch (error) {
+    setBusy(false)
+    setState(String(error), 'error')
+  }
+}
+
 /** Ask about the pixels already captured, without taking a new screenshot. */
 async function resend(mode: 'quick' | 'debug'): Promise<void> {
   if (busy) return
@@ -183,7 +227,7 @@ async function resend(mode: 'quick' | 'debug'): Promise<void> {
   setBusy(true)
   setState(mode === 'debug' ? 'Debugging…' : 'Sending…', 'working')
   try {
-    await askLastShot(mode)
+    await sendStaged('', mode)
   } catch (error) {
     setBusy(false)
     setState(String(error), 'error')
@@ -202,18 +246,31 @@ function handleAssist(event: AssistEvent): void {
     case 'thinking':
       setState('Thinking…', 'working')
       break
+    case 'staged':
+      setBusy(false)
+      setState('Staged', 'idle')
+      void refreshStaged()
+      toast(`Screenshot ${event.count} staged`)
+      break
+    case 'notice':
+      setBusy(false)
+      setState(event.text || 'Ready', 'idle')
+      break
     case 'done':
       setBusy(false)
       lastAnswer = event.text
       renderText(answer, event.text)
       copyButton.disabled = false
+      typeButton.disabled = false
       setState('Done', 'idle')
+      void refreshStaged()
       break
     case 'error':
       setBusy(false)
       setState('Could not answer', 'error')
       renderText(answer, event.error)
       copyButton.disabled = true
+      void refreshStaged()
       break
   }
 }
@@ -364,6 +421,13 @@ hideButton.addEventListener('click', () => void hidePanel())
 settingsButton.addEventListener('click', () => toggleView('settings'))
 shortcutsButton.addEventListener('click', () => toggleView('shortcuts'))
 sendButton.addEventListener('click', () => void resend('quick'))
+addButton.addEventListener('click', () => void stageOne())
+typeButton.addEventListener('click', () => void toggleTyper())
+stageClear.addEventListener('click', async () => {
+  await clearStaged()
+  await refreshStaged()
+  toast('Staged screenshots cleared')
+})
 debugButton.addEventListener('click', () => void resend('debug'))
 
 copyButton.addEventListener('click', async () => {
@@ -480,6 +544,28 @@ function toggleDim(): void {
 // Boot
 // ---------------------------------------------------------------------------
 
+/**
+ * Arm or fire the auto-typer.
+ *
+ * The panel marks itself while armed so the state is visible while the user
+ * switches to the target window; the second press types.
+ */
+async function toggleTyper(): Promise<void> {
+  if (!runningInTauri) {
+    toast('Needs the desktop app.', 'error')
+    return
+  }
+  try {
+    const chars = await armTyper()
+    const armed = panel.classList.toggle('armed')
+    setState(armed ? `Armed: ${chars} chars` : 'Ready', 'idle')
+    if (armed) toast('Focus the window, press Ctrl+Shift+Y again')
+  } catch (error) {
+    panel.classList.remove('armed')
+    setState(String(error), 'error')
+  }
+}
+
 async function boot(): Promise<void> {
   renderShortcuts()
 
@@ -504,6 +590,7 @@ async function boot(): Promise<void> {
   await onShortcutsToggle(() => toggleView('shortcuts'))
   await onDimToggle(toggleDim)
 
+  void refreshStaged()
   if (!runningInTauri) setState('Browser preview')
   return Promise.resolve()
 }

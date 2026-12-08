@@ -264,6 +264,36 @@ input::placeholder {
   gap: 5px;
 }
 
+/* ---- staged screenshots ---- */
+
+.stage-row {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 7px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.stage-count {
+  overflow: hidden;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* An armed typer is the one state where the panel must not be mistaken for
+   idle, so it is marked with a border rather than a colour. */
+.panel.armed {
+  border-color: var(--line-strong);
+  box-shadow: 0 0 0 2px var(--bg-strong), 0 8px 26px rgba(0, 0, 0, 0.16);
+}
+
 /* ---- shortcuts overlay ---- */
 
 .keys {

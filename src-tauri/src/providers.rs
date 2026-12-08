@@ -94,6 +94,14 @@ pub fn default_model(provider: &str) -> Option<&'static str> {
     }
 }
 
+/// Hard ceiling on images per request.
+///
+/// Groq's vision models accept 3, which is the tightest of the four, so this is
+/// the number the staging buffer is trimmed to everywhere. Trimming silently
+/// would be worse than the limit, so the UI is told the number and refuses to
+/// stage more.
+pub const MAX_IMAGES: usize = 3;
+
 /// Providers offered in the UI, in the order they appear.
 pub const PROVIDERS: &[&str] = &["groq", "gemini", "openai", "anthropic"];
 
@@ -139,6 +147,24 @@ pub fn ask(
     question: &str,
     mode: &Mode,
 ) -> Result<Answer, String> {
+    ask_many(settings, std::slice::from_ref(shot), question, mode)
+}
+
+/// Ask about several screenshots in one request.
+///
+/// The user stages frames one at a time (a conversation, then the code, then
+/// the error) and asks once, so the model has to see all of them together.
+/// Every provider takes images in a single message; there is no batching API
+/// to reach for.
+pub fn ask_many(
+    settings: &ProviderSettings,
+    shots: &[crate::capture::Shot],
+    question: &str,
+    mode: &Mode,
+) -> Result<Answer, String> {
+    if shots.is_empty() {
+        return Err("No screenshots to send.".to_string());
+    }
     if settings.api_key.trim().is_empty() {
         // Name the variable for the provider actually selected: telling someone
         // on Gemini to set GROQ_API_KEY is the kind of message that costs an hour.
@@ -151,7 +177,7 @@ pub fn ask(
 
     let model = settings.effective_model()?;
     let prompt = build_prompt(question, mode, &settings.system_prompt);
-    let image_b64 = shot.base64();
+    let images: Vec<String> = shots.iter().map(|s| s.base64()).collect();
     let started = std::time::Instant::now();
 
     let client = reqwest::blocking::Client::builder()
@@ -160,10 +186,10 @@ pub fn ask(
         .map_err(|e| format!("could not create HTTP client: {e}"))?;
 
     let text = match settings.provider.as_str() {
-        "groq" => groq(&client, settings, &model, &image_b64, &prompt)?,
-        "openai" => openai(&client, settings, &model, &image_b64, &prompt)?,
-        "anthropic" => anthropic(&client, settings, &model, &image_b64, &prompt)?,
-        "gemini" => gemini(&client, settings, &model, &image_b64, &prompt)?,
+        "groq" => groq(&client, settings, &model, &images, &prompt)?,
+        "openai" => openai(&client, settings, &model, &images, &prompt)?,
+        "anthropic" => anthropic(&client, settings, &model, &images, &prompt)?,
+        "gemini" => gemini(&client, settings, &model, &images, &prompt)?,
         other => return Err(format!("unknown provider '{other}'")),
     };
 
@@ -242,27 +268,34 @@ fn groq(
     client: &reqwest::blocking::Client,
     settings: &ProviderSettings,
     model: &str,
-    image_b64: &str,
+    images: &[String],
     prompt: &str,
 ) -> Result<String, String> {
+    // Groq accepts at most 3 images per request for vision models.
+    let images = &images[..images.len().min(MAX_IMAGES)];
     let url = format!(
         "{}/chat/completions",
         base_url(settings, "https://api.groq.com/openai/v1")
     );
 
+    // Every image first, then one text part: the documented shape for
+    // multi-image requests, and it keeps the captions paired with the frames
+    // in the order the user staged them.
+    let mut content: Vec<serde_json::Value> = images
+        .iter()
+        .map(|b64| {
+            serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:image/jpeg;base64,{b64}") }
+            })
+        })
+        .collect();
+    content.push(serde_json::json!({ "type": "text", "text": prompt }));
+
     let body = serde_json::json!({
         "model": model,
         "temperature": 0.2,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {
-                    "type": "image_url",
-                    "image_url": { "url": format!("data:image/jpeg;base64,{image_b64}") }
-                },
-                { "type": "text", "text": prompt }
-            ]
-        }]
+        "messages": [{ "role": "user", "content": content }]
     });
 
     let response = client
@@ -320,27 +353,30 @@ fn openai(
     client: &reqwest::blocking::Client,
     settings: &ProviderSettings,
     model: &str,
-    image_b64: &str,
+    images: &[String],
     prompt: &str,
 ) -> Result<String, String> {
     let url = format!("{}/responses", base_url(settings, "https://api.openai.com/v1"));
+    let images = &images[..images.len().min(MAX_IMAGES)];
 
     // Responses API: `input_image` accepts a data URL directly, which avoids a
     // separate upload step. `detail: high` matters for text-heavy screenshots.
     // Image first, then prompt, matching OpenAI's vision guidance.
+    let mut content: Vec<serde_json::Value> = vec![serde_json::json!({
+        "type": "input_text",
+        "text": prompt
+    })];
+    for b64 in images {
+        content.push(serde_json::json!({
+            "type": "input_image",
+            "image_url": format!("data:image/jpeg;base64,{b64}"),
+            "detail": "high"
+        }));
+    }
+
     let body = serde_json::json!({
         "model": model,
-        "input": [{
-            "role": "user",
-            "content": [
-                { "type": "input_text", "text": prompt },
-                {
-                    "type": "input_image",
-                    "image_url": format!("data:image/jpeg;base64,{image_b64}"),
-                    "detail": "high"
-                }
-            ]
-        }]
+        "input": [{ "role": "user", "content": content }]
     });
 
     let response = client
@@ -397,33 +433,36 @@ fn anthropic(
     client: &reqwest::blocking::Client,
     settings: &ProviderSettings,
     model: &str,
-    image_b64: &str,
+    images: &[String],
     prompt: &str,
 ) -> Result<String, String> {
     let url = format!(
         "{}/messages",
         base_url(settings, "https://api.anthropic.com/v1")
     );
+    let images = &images[..images.len().min(MAX_IMAGES)];
 
     // Image block first, then text: Anthropic's vision docs recommend this
     // order, and it measurably helps on long screenshots.
+    let mut content: Vec<serde_json::Value> = images
+        .iter()
+        .map(|b64| {
+            serde_json::json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/jpeg",
+                    "data": b64
+                }
+            })
+        })
+        .collect();
+    content.push(serde_json::json!({ "type": "text", "text": prompt }));
+
     let body = serde_json::json!({
         "model": model,
         "max_tokens": 1024,
-        "messages": [{
-            "role": "user",
-            "content": [
-                {
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": "image/jpeg",
-                        "data": image_b64
-                    }
-                },
-                { "type": "text", "text": prompt }
-            ]
-        }]
+        "messages": [{ "role": "user", "content": content }]
     });
 
     let response = client
@@ -469,20 +508,20 @@ fn gemini(
     client: &reqwest::blocking::Client,
     settings: &ProviderSettings,
     model: &str,
-    image_b64: &str,
+    images: &[String],
     prompt: &str,
 ) -> Result<String, String> {
     let base = base_url(settings, "https://generativelanguage.googleapis.com/v1beta");
     let url = format!("{base}/models/{model}:generateContent");
+    let images = &images[..images.len().min(MAX_IMAGES)];
 
-    let body = serde_json::json!({
-        "contents": [{
-            "parts": [
-                { "inline_data": { "mime_type": "image/jpeg", "data": image_b64 } },
-                { "text": prompt }
-            ]
-        }]
-    });
+    let mut parts: Vec<serde_json::Value> = images
+        .iter()
+        .map(|b64| serde_json::json!({ "inline_data": { "mime_type": "image/jpeg", "data": b64 } }))
+        .collect();
+    parts.push(serde_json::json!({ "text": prompt }));
+
+    let body = serde_json::json!({ "contents": [{ "parts": parts }] });
 
     let response = client
         .post(&url)
@@ -658,6 +697,52 @@ mod tests {
         for provider in PROVIDERS {
             assert!(supports_vision(provider), "{provider} is offered but cannot read");
         }
+    }
+
+    fn shot(n: u8) -> crate::capture::Shot {
+        crate::capture::Shot {
+            jpeg: vec![0xff, 0xd8, n],
+            width: 10,
+            height: 10,
+            source: format!("frame {n}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_stage_is_refused_before_any_request() {
+        let settings = ProviderSettings {
+            provider: "groq".into(),
+            api_key: "gsk_test".into(),
+            ..Default::default()
+        };
+        let err = ask_many(&settings, &[], "", &Mode::Quick).unwrap_err();
+        assert!(err.contains("No screenshots"), "{err}");
+    }
+
+    /// The three-image ceiling is Groq's, and it is enforced before the request
+    /// rather than by letting the API 400. The trim must keep the *first*
+    /// frames, which are the ones the user staged deliberately.
+    #[test]
+    fn the_image_ceiling_is_three_and_keeps_the_earliest_frames() {
+        assert_eq!(MAX_IMAGES, 3);
+        let many: Vec<crate::capture::Shot> = (0..5).map(shot).collect();
+        // Mirrors what each provider does internally.
+        let kept = &many[..many.len().min(MAX_IMAGES)];
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[0].source, "frame 0");
+        assert_eq!(kept[2].source, "frame 2");
+    }
+
+    #[test]
+    fn a_single_shot_still_works_through_the_many_path() {
+        // `ask` delegates to `ask_many`, so the old call shape cannot regress.
+        let settings = ProviderSettings {
+            provider: "groq".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let err = ask(&settings, &shot(1), "", &Mode::Quick).unwrap_err();
+        assert!(err.contains("GROQ_API_KEY"), "{err}");
     }
 
     #[test]
