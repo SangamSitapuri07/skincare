@@ -500,8 +500,8 @@ config directory on a second machine is refused — see `src-tauri/src/gate.rs`.
 
 | File | Where | What it is |
 | --- | --- | --- |
-| `Ghost Panel_0.5.0_x64-setup.exe` | `src-tauri/target/release/bundle/nsis/` | the one you send people |
-| `ghost-panel.exe` | `src-tauri/target/release/` | the same app, no installer |
+| `Display Helper_0.5.0_x64-setup.exe` | `src-tauri/target/release/bundle/nsis/` | the one you send people |
+| `display-helper.exe` | `src-tauri/target/release/` | the same app, no installer |
 
 The installer name comes from `productName` in `src-tauri/tauri.conf.json` plus
 the version in `Cargo.toml`. To ship a differently named binary, change
@@ -509,12 +509,40 @@ the version in `Cargo.toml`. To ship a differently named binary, change
 Programs & Features, so it should be something you are happy to see there.
 
 ```bash
-GHOST_API_BASE=https://auwcmcfsdacwallwmgfk.supabase.co/functions/v1/skincare npm run build
+PANEL_API_BASE=https://auwcmcfsdacwallwmgfk.supabase.co/functions/v1/skincare npm run build
 ```
 
-`GHOST_API_BASE` bakes the endpoint in. Without it the built-in default is used,
+`PANEL_API_BASE` bakes the endpoint in. Without it the built-in default is used,
 which is the same URL, so the app works either way — the variable matters when
-you point a build at a different deployment.
+you point a build at a different deployment. The old `GHOST_API_BASE` spelling
+is still read, with a warning, so an existing build script keeps working.
+
+### Changing the icon
+
+Put your `.ico` at `src-tauri/icons/logo.ico` and run:
+
+```bash
+python scripts/set-icon.py
+```
+
+That writes every icon Tauri needs — `icon.ico` for the exe, installer,
+shortcut, tray and Alt-Tab; the `png` sizes for the window and the bundle; the
+Microsoft Store tiles; and `icon.icns` for macOS. Standard-library Python only,
+no `npm install`, works offline.
+
+Then `npm run build`. The artwork appears in the tray, on the shortcut, on the
+installer and in Programs & Features.
+
+Two things worth knowing:
+
+* **Use a 256x256 frame.** Everything smaller is scaled down from the largest
+  frame in the `.ico`, so a 48x48 original stays soft even at 32x32.
+* **The frame must be PNG-compressed.** Frames stored as raw DIB bitmaps are
+  rejected with a message rather than half-converted; re-export the `.ico`
+  with PNG compression (any online converter, or `npx tauri icon`).
+
+`npx tauri icon your-logo.png` is the other route, and it needs a square PNG
+rather than an `.ico`. Both end up writing the same files.
 
 ### On the file size
 
