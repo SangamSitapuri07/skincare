@@ -154,6 +154,22 @@ impl Resolved {
     pub fn provider_settings(&self) -> crate::providers::ProviderSettings {
         EnvSettings::from_env(&self.env).provider_settings()
     }
+
+    /// The same settings, with the signed-in session token standing in for the
+    /// provider key when the provider is `hosted`.
+    ///
+    /// Kept separate from `provider_settings` so the direct providers' message
+    /// ("put GROQ_API_KEY in .env") never starts naming a token that is not a
+    /// key, and so nothing here needs a token to exist until hosted is chosen.
+    pub fn provider_settings_with(&self, session_token: Option<&str>) -> crate::providers::ProviderSettings {
+        let mut settings = self.provider_settings();
+        if settings.provider == "hosted" {
+            if let Some(token) = session_token {
+                settings.api_key = token.to_string();
+            }
+        }
+        settings
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +246,33 @@ mod tests {
         let resolved = EnvSettings::from_env(&env);
         assert_eq!(resolved.provider, "groq");
         assert_eq!(resolved.api_key, "gsk_x");
+    }
+
+    #[test]
+    fn hosted_takes_the_session_token_as_its_credential() {
+        let mut resolved = Resolved {
+            stored: StoredSettings::default(),
+            env: env_with(None, Some("hosted")),
+            env_files: Vec::new(),
+            settings_path: std::path::PathBuf::from("/app/settings.json"),
+            warning: None,
+        };
+
+        // No session: the request must fail rather than pretend to be signed in.
+        let signed_out = resolved.provider_settings_with(None);
+        assert_eq!(signed_out.provider, "hosted");
+        assert!(signed_out.api_key.is_empty());
+
+        // Signed in: the token stands in for the key.
+        let signed_in = resolved.provider_settings_with(Some("sk_live_token"));
+        assert_eq!(signed_in.provider, "hosted");
+        assert_eq!(signed_in.api_key, "sk_live_token");
+
+        // A token must never leak into a direct provider's credentials.
+        resolved.env = env_with(Some("gsk_direct"), Some("groq"));
+        let direct = resolved.provider_settings_with(Some("sk_live_token"));
+        assert_eq!(direct.provider, "groq");
+        assert_eq!(direct.api_key, "gsk_direct");
     }
 
     #[test]

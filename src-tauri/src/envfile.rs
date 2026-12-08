@@ -65,6 +65,9 @@ pub fn variable_for(provider: &str) -> &'static str {
         "gemini" => VAR_GEMINI_KEY,
         "openai" => VAR_OPENAI_KEY,
         "anthropic" => VAR_ANTHROPIC_KEY,
+        // Hosted has no key: the session token from sign-in is the credential.
+        // Returned as empty so a caller looking for advice says "sign in".
+        "hosted" => "",
         _ => VAR_GROQ_KEY,
     }
 }

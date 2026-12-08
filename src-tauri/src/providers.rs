@@ -90,6 +90,9 @@ pub fn default_model(provider: &str) -> Option<&'static str> {
         "gemini" => Some("gemini-3.5-flash-lite"),
         "openai" => Some("gpt-4.1-mini"),
         "anthropic" => Some("claude-sonnet-5-5"),
+        // The hosted provider asks the server which model it is running; the
+        // name here is only what the panel displays before the first answer.
+        "hosted" => Some("server default"),
         _ => None,
     }
 }
@@ -103,7 +106,7 @@ pub fn default_model(provider: &str) -> Option<&'static str> {
 pub const MAX_IMAGES: usize = 3;
 
 /// Providers offered in the UI, in the order they appear.
-pub const PROVIDERS: &[&str] = &["groq", "gemini", "openai", "anthropic"];
+pub const PROVIDERS: &[&str] = &["groq", "gemini", "openai", "anthropic", "hosted"];
 
 /// True for a provider that can read an image.
 pub fn supports_vision(provider: &str) -> bool {
@@ -117,6 +120,7 @@ pub fn provider_label(provider: &str) -> &'static str {
         "gemini" => "Google Gemini",
         "openai" => "OpenAI",
         "anthropic" => "Anthropic",
+        "hosted" => "Ghost Panel (hosted)",
         _ => "Unknown provider",
     }
 }
@@ -166,6 +170,13 @@ pub fn ask_many(
         return Err("No screenshots to send.".to_string());
     }
     if settings.api_key.trim().is_empty() {
+        // Hosted has no key to name: the credential is the session token the
+        // sign-in already wrote, so the fix is to sign in, not to edit `.env`.
+        if settings.provider == "hosted" {
+            return Err(
+                "Not signed in. Sign in with your code and password, then ask again.".to_string(),
+            );
+        }
         // Name the variable for the provider actually selected: telling someone
         // on Gemini to set GROQ_API_KEY is the kind of message that costs an hour.
         return Err(format!(
@@ -190,6 +201,7 @@ pub fn ask_many(
         "openai" => openai(&client, settings, &model, &images, &prompt)?,
         "anthropic" => anthropic(&client, settings, &model, &images, &prompt)?,
         "gemini" => gemini(&client, settings, &model, &images, &prompt)?,
+        "hosted" => hosted(&client, settings, &images, &prompt)?,
         other => return Err(format!("unknown provider '{other}'")),
     };
 
@@ -343,6 +355,121 @@ fn groq(
     }
 
     Err("Groq returned an empty answer.".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Hosted — the Ghost Panel edge function, holding the provider key
+// ---------------------------------------------------------------------------
+
+/// Ask the backend instead of a provider directly.
+///
+/// The whole point of this path is that **no key exists on this machine**. The
+/// request carries the session token the gate already issued, and the server
+/// decides whether the account is still enabled, has quota left, and which
+/// model to use. Cutting off the account cuts off the answers, because there is
+/// nothing local to patch out.
+///
+/// The endpoint is the same one the gate talks to (`GHOST_BASE_URL`), so a
+/// build handed to another machine already points at the right server. `api_key`
+/// carries the session token here for the same reason the direct providers use
+/// it: it is the credential the request is authenticated with.
+///
+/// The body is the OpenAI chat shape because that is what `/chat` proxies
+/// straight through to Groq — one less translation to get wrong.
+fn hosted(
+    client: &reqwest::blocking::Client,
+    settings: &ProviderSettings,
+    images: &[String],
+    prompt: &str,
+) -> Result<String, String> {
+    if settings.api_key.trim().is_empty() {
+        return Err(
+            "Not signed in to Ghost Panel. Sign in with your code and password first.".to_string(),
+        );
+    }
+
+    let base = base_url(settings, crate::gate::DEFAULT_API_BASE);
+    let url = format!("{}/chat", base.trim_end_matches('/'));
+
+    let mut content: Vec<serde_json::Value> = images
+        .iter()
+        .map(|b64| {
+            serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:image/jpeg;base64,{b64}") }
+            })
+        })
+        .collect();
+    content.push(serde_json::json!({ "type": "text", "text": prompt }));
+
+    // `max_tokens` is deliberately absent: the server caps it so a client
+    // cannot drain a shared quota in one request.
+    let body = serde_json::json!({
+        "model": if settings.model.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(settings.model.trim().to_string())
+        },
+        "temperature": 0.2,
+        "messages": [{ "role": "user", "content": content }]
+    });
+
+    let response = client
+        .post(&url)
+        .bearer_auth(settings.api_key.trim())
+        .json(&body)
+        .send()
+        .map_err(|e| format!("could not reach the Ghost Panel server: {e}"))?;
+
+    let status = response.status();
+    let raw = response.text().unwrap_or_default();
+    let code = status.as_u16();
+
+    // Quota and revocation have their own wording: "check your network" sends
+    // people looking in the wrong place.
+    if code == 401 {
+        return Err("Your session expired. Sign in again with your code and password.".to_string());
+    }
+    if code == 403 {
+        return Err("This code has been disabled. Ask the administrator to re-enable it.".to_string());
+    }
+    if code == 429 {
+        return match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) => {
+                let limit = v
+                    .get("error")
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("daily limit reached");
+                let reset = v.get("resetAt").and_then(|r| r.as_str()).unwrap_or("");
+                if reset.is_empty() {
+                    format!("{limit}. Try again tomorrow.")
+                } else {
+                    format!("{limit}. Resets at {reset}.")
+                }
+            }
+            Err(_) => "Daily limit reached. Try again tomorrow.".to_string(),
+        };
+    }
+    if !status.is_success() {
+        return Err(http_error("Ghost Panel", code, &raw));
+    }
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("the server returned unreadable JSON: {e}"))?;
+
+    if let Some(text) = parsed
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|v| v.as_str())
+    {
+        if !text.trim().is_empty() {
+            return Ok(text.trim().to_string());
+        }
+    }
+
+    Err("the server returned an empty answer.".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +823,41 @@ mod tests {
         assert!(supports_vision("groq"));
         for provider in PROVIDERS {
             assert!(supports_vision(provider), "{provider} is offered but cannot read");
+        }
+    }
+
+    #[test]
+    fn hosted_is_offered_and_labelled() {
+        assert!(PROVIDERS.contains(&"hosted"));
+        assert!(supports_vision("hosted"));
+        assert_eq!(provider_label("hosted"), "Ghost Panel (hosted)");
+    }
+
+    #[test]
+    fn hosted_asks_for_a_sign_in_not_an_api_key() {
+        let settings = ProviderSettings {
+            provider: "hosted".into(),
+            api_key: String::new(),
+            ..Default::default()
+        };
+        let err = ask_many(&settings, &[shot(1)], "", &Mode::Quick)
+            .unwrap_err();
+        // The fix is to sign in. Sending someone to `.env` for a key that does
+        // not exist on this machine is the mistake this guards.
+        assert!(err.to_lowercase().contains("sign in"), "{err}");
+        assert!(!err.contains("API key"), "{err}");
+    }
+
+    #[test]
+    fn hosted_has_no_env_variable_to_point_at() {
+        // "Put ...=... in .env" must never be said for hosted: there is no key.
+        assert_eq!(crate::envfile::variable_for("hosted"), "");
+    }
+
+    #[test]
+    fn every_offered_provider_has_a_display_name() {
+        for provider in PROVIDERS {
+            assert_ne!(provider_label(provider), "Unknown provider", "{provider}");
         }
     }
 

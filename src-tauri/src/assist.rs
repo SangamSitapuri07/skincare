@@ -89,6 +89,17 @@ fn resolved(app: &AppHandle) -> settings::Resolved {
     resolved_from(dir, stored, warning)
 }
 
+/// The provider settings for one request, with the signed-in token filled in
+/// when the provider is `hosted`.
+///
+/// Read fresh from `session.json` on every call rather than cached: a sign-out
+/// or a revocation must take effect on the *next* question, not the next launch.
+fn provider_settings(app: &AppHandle) -> crate::providers::ProviderSettings {
+    let dir = config_dir(app);
+    let session = crate::gate::load(&dir);
+    resolved(app).provider_settings_with(session.as_ref().map(|s| s.token.as_str()))
+}
+
 fn resolved_from(
     dir: std::path::PathBuf,
     stored: StoredSettings,
@@ -201,7 +212,7 @@ pub fn run_with_mode(app: AppHandle, question: String, mode: providers::Mode) {
         // why this whole pipeline lives on a worker thread. Every value the
         // request uses came from `.env`, resolved a few lines above.
         let result = providers::ask(
-            &resolved.provider_settings(),
+            &provider_settings(&app),
             &shot,
             &question,
             &mode,
@@ -366,10 +377,9 @@ pub fn ask_last(app: &AppHandle, mode: providers::Mode) {
         thinking.bytes = shot.jpeg.len();
         emit(&app, thinking);
 
-        let resolved = resolved(&app);
         // A typed question is ignored here on purpose: these hotkeys are the
         // "no typing" path, and the mode carries the instruction.
-        match providers::ask(&resolved.provider_settings(), &shot, "", &mode) {
+        match providers::ask(&provider_settings(&app), &shot, "", &mode) {
             Ok(answer) => {
                 let mut event = AssistEvent::stage("done");
                 event.text = answer.text;
@@ -469,8 +479,7 @@ pub fn send_staged(app: &AppHandle, question: String, mode: providers::Mode) {
         thinking.bytes = shots.iter().map(|s| s.jpeg.len()).sum();
         emit(&app, thinking);
 
-        let resolved = resolved(&app);
-        match providers::ask_many(&resolved.provider_settings(), &shots, &question, &mode) {
+        match providers::ask_many(&provider_settings(&app), &shots, &question, &mode) {
             Ok(answer) => {
                 let mut event = AssistEvent::stage("done");
                 event.text = answer.text;
@@ -546,8 +555,7 @@ pub fn ask_about_file(app: AppHandle) {
                 .unwrap_or_else(|| "image".into()),
         };
 
-        let resolved = resolved(&app);
-        match providers::ask(&resolved.provider_settings(), &shot, "", &providers::Mode::Quick) {
+        match providers::ask(&provider_settings(&app), &shot, "", &providers::Mode::Quick) {
             Ok(answer) => {
                 let mut event = AssistEvent::stage("done");
                 event.text = answer.text;

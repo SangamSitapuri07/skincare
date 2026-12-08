@@ -40,6 +40,7 @@ Ctrl/Cmd+Shift+A  ─►  panel appears, question box focused, type then Enter
 | Google Gemini | `GEMINI_API_KEY` | `POST /v1beta/models/{model}:generateContent` with `inline_data` | `gemini-3.5-flash-lite` |
 | OpenAI | `OPENAI_API_KEY` | `POST /v1/responses` with `input_image` | `gpt-4.1-mini` |
 | Anthropic | `ANTHROPIC_API_KEY` | `POST /v1/messages` with a base64 image block | `claude-sonnet-5-5` |
+| **Ghost Panel (hosted)** | none — the sign-in token | `POST /chat` on `GHOST_BASE_URL` | server decides |
 
 Model defaults are just defaults: override the model in settings or with
 `GHOST_MODEL`, and set `GHOST_BASE_URL` if you go through a gateway or proxy.
@@ -87,6 +88,58 @@ cp .env.example .env
 `GHOST_PROVIDER` still picks the provider for a self-hosted build
 (`groq` by default, or `gemini` with a `GEMINI_API_KEY`). That path is for
 development; the shared deployment uses Groq server-side.
+
+### Personal install: hosted mode
+
+The default build assumes you are signing in, and signs every request through
+the server. That is the mode to use on your own laptop: **no provider key on
+your machine at all**, and your quota still counted.
+
+`.env` next to the exe (or in the app config directory):
+
+```env
+GHOST_PROVIDER=hosted
+GHOST_BASE_URL=https://auwcmcfsdacwallwmgfk.supabase.co/functions/v1/skincare
+```
+
+Then launch, sign in with your code and password, and ask. What happens on each
+question:
+
+1. The panel reads `session.json` for the token the sign-in issued.
+2. `POST /chat` goes out with that token — no `GROQ_API_KEY` on the machine.
+3. The server checks the account is enabled, has quota left, and calls Groq
+   with the server-side key.
+4. The answer comes back with the usage recorded against your code.
+
+What this buys you over `GHOST_PROVIDER=groq` with a local key:
+
+| | Local key (`groq`) | Hosted |
+| --- | --- | --- |
+| Provider key on your disk | yes | **no** |
+| Quota / usage recorded | no | **yes** |
+| Kill switch from the dashboard | no | **yes** |
+| Works with no internet | **yes** | no |
+| Needs the server to be up | no | **yes** |
+
+The two errors that look like something else and are not:
+
+| Panel says | What actually happened |
+| --- | --- |
+| `Your session expired` | 401 — sign in again |
+| `This code has been disabled` | 403 — the account was revoked in the dashboard |
+| `daily limit reached … Resets at …` | 429 — quota, not a network fault |
+
+`GHOST_MODEL` is optional in hosted mode: leave it unset and the server picks,
+set it and the server is told which model you want (it still caps `max_tokens`).
+
+#### Setting the server-side key once
+
+```bash
+supabase secrets set GROQ_API_KEY=gsk_... --project-ref auwcmcfsdacwallwmgfk
+```
+
+Without it, `/chat` answers `server is missing GROQ_API_KEY` and every hosted
+request fails. Local-key mode is unaffected.
 
 ## Does the invisibility actually work?
 
