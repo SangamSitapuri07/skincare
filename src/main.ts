@@ -85,7 +85,7 @@ const SHORTCUTS: Array<{ keys: string; what: string }> = [
   { keys: 'Ctrl + Shift + M', what: 'Stage another screenshot (up to 3)' },
   { keys: 'Ctrl + Shift + Y', what: 'Auto-typer: press once to arm, again to type' },
   { keys: 'Alt + C', what: 'Pause / resume typing mid-answer' },
-  { keys: 'Alt + K', what: 'Any-key trigger (arm, then press any key)' },
+  { keys: 'Alt + K', what: 'Arm typing (same as Ctrl+Shift+Y)' },
   { keys: 'Alt + N', what: 'Hide the panel from taskbar and Alt-Tab' },
   { keys: 'Ctrl + Shift + X', what: 'Stop typing / leave auto-typer' },
   { keys: 'Ctrl + Shift + T', what: 'Start / pause typing' },
@@ -476,7 +476,11 @@ async function stopTyper(): Promise<void> {
  */
 function applyAccess(view: AccessView): void {
   if (!view.allowed) {
-    showView('login')
+    // Only two reasons mean the sign-in card is the honest answer. For
+    // `offline` the session on disk is untouched, so replacing the whole panel
+    // with a password prompt would be a lie that costs the person a re-login
+    // every time their wifi hiccups.
+    if (view.reason !== 'offline') showView('login')
     loginHint.textContent = view.signed_in
       ? 'Signed in, but there is nothing left to use today.'
       : 'Enter the code and password you were given.'

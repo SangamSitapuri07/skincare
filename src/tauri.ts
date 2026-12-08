@@ -53,6 +53,8 @@ export async function setCaptureProtection(enabled: boolean): Promise<boolean> {
 export type AccessView = {
   signed_in: boolean
   allowed: boolean
+  /** `no-session` | `revoked` | `offline` | `exhausted`, or empty when fine. */
+  reason: string
   message: string
   code: string
   display_name: string
@@ -70,6 +72,7 @@ export async function accessStatus(): Promise<AccessView> {
     return {
       signed_in: false,
       allowed: false,
+      reason: 'no-session',
       message: 'Run the desktop app to sign in.',
       code: '',
       display_name: '',

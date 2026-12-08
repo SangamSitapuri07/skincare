@@ -44,14 +44,23 @@ pub struct EnvSettings {
 impl EnvSettings {
     /// The provider/key/model/prompt a request will use, given a parsed `.env`.
     ///
-    /// `GHOST_PROVIDER` names the provider; an unknown name falls back to Groq
-    /// rather than failing, because a typo in a shell variable should not make
-    /// the app unusable. The key is then looked up for whichever provider is in
-    /// force, so switching provider needs no second edit.
+    /// `GHOST_PROVIDER` names the provider; an unknown name falls back to the
+    /// default rather than failing, because a typo in a shell variable should
+    /// not make the app unusable. The key is then looked up for whichever
+    /// provider is in force, so switching provider needs no second edit.
+    ///
+    /// The default is `hosted`, not `groq`. A normal install has no `.env` at
+    /// all — access is an 8-digit code and a password typed into the panel, and
+    /// the server holds the provider key. Defaulting to `groq` meant that every
+    /// such install resolved to a provider it had no key for: the session token
+    /// was never substituted, so `/chat` and `/me` were called unauthenticated
+    /// and the panel showed "Not signed in" while a valid `session.json` sat on
+    /// disk. A source build that wants BYOK still sets `GHOST_PROVIDER=groq`
+    /// in `.env`; that is the case where a key is present to use.
     pub fn from_env(env: &crate::envfile::EnvValues) -> Self {
         let provider = match env.provider.as_ref() {
             Some((id, _)) if crate::providers::PROVIDERS.contains(&id.as_str()) => id.clone(),
-            _ => "groq".to_string(),
+            _ => "hosted".to_string(),
         };
 
         let api_key = env
@@ -122,13 +131,6 @@ pub struct StoredSettings {
     pub capture_target: String,
     /// Last question the user typed, reused by the hotkeys.
     pub quick_question: String,
-    /// "Press any key to type", via a low-level keyboard hook.
-    ///
-    /// Off by default: the hook is the same API keyloggers use, and a build
-    /// that installs one unprompted is flagged by every tool that inspects
-    /// behaviour. On a machine you own, turning it on is a deliberate choice.
-    #[serde(default)]
-    pub any_key_trigger: bool,
     /// Remove the panel from the taskbar and Alt-Tab.
     #[serde(default = "default_true")]
     pub hide_window: bool,
@@ -149,9 +151,6 @@ impl Default for StoredSettings {
             ask_hotkey: "CommandOrControl+Shift+A".into(),
             capture_target: "display".into(),
             quick_question: String::new(),
-            // Both are about concealment or keystroke visibility, so neither is
-            // on until the person using the machine asks for it.
-            any_key_trigger: false,
             // Window hiding is not concealment from the user: it is the normal
             // tray-app behaviour, the same as `skipTaskbar`.
             hide_window: true,
@@ -269,8 +268,36 @@ mod tests {
             },
         ));
         let resolved = EnvSettings::from_env(&env);
-        assert_eq!(resolved.provider, "groq");
-        assert_eq!(resolved.api_key, "gsk_x");
+        // The fallback is `hosted`, not `groq`: a normal install has no `.env`
+        // and no key, so falling back to a direct provider produced a provider
+        // it could not authenticate with and a "Not signed in" panel.
+        assert_eq!(resolved.provider, "hosted");
+        assert!(resolved.api_key.is_empty());
+    }
+
+    /// The regression that made a signed-in install look signed out.
+    ///
+    /// With no `.env` at all — the normal case — the provider used to resolve
+    /// to `groq`, so `provider_settings_with` skipped the token substitution
+    /// (it only fires for `hosted`) and every request went out with an empty
+    /// key. `hosted` must be what an unconfigured install gets.
+    #[test]
+    fn an_install_with_no_env_resolves_to_hosted_and_uses_the_token() {
+        let resolved = Resolved {
+            stored: StoredSettings::default(),
+            env: env_with(None, None),
+            env_files: Vec::new(),
+            settings_path: std::path::PathBuf::from("/app/settings.json"),
+            warning: None,
+        };
+
+        let signed_out = resolved.provider_settings_with(None);
+        assert_eq!(signed_out.provider, "hosted");
+        assert!(signed_out.api_key.is_empty());
+
+        let signed_in = resolved.provider_settings_with(Some("sk_session"));
+        assert_eq!(signed_in.provider, "hosted");
+        assert_eq!(signed_in.api_key, "sk_session");
     }
 
     #[test]

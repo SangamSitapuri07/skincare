@@ -35,13 +35,15 @@ mod assist;
 mod capture;
 mod envfile;
 mod gate;
-// `hide` and `hook` carry Win32 code and are compiled only where they can be
-// linked. The commands that use them keep a non-Windows answer so the UI never
-// has to know which platform it is on.
+// `hide` carries Win32 code and is compiled only where it can be linked. The
+// commands that use it keep a non-Windows answer so the UI never has to know
+// which platform it is on.
+//
+// `hook` is gone: the low-level keyboard hook that turned any key into "start
+// typing" was removed. Typing is armed and fired by the same hotkey, which
+// needs no global hook at all.
 #[cfg(windows)]
 mod hide;
-#[cfg(windows)]
-mod hook;
 mod panel;
 mod providers;
 mod settings;
@@ -328,8 +330,7 @@ fn hotkeys_for(stored: &settings::StoredSettings) -> Vec<(Shortcut, &'static str
 
     // Escape hatches.
     add("CommandOrControl+Shift+G", "hide");
-    // Cancels an armed typing run. Registered rather than hooked, so it works
-    // without the keyboard hook this app refuses to install.
+    // Cancels an armed typing run. A registered hotkey, not a hook.
     add("CommandOrControl+Shift+X", "cancel-type");
     add("CommandOrControl+Shift+P", "protect");
     add("CommandOrControl+Shift+Space", "summon");
@@ -416,22 +417,14 @@ fn dispatch(app: &AppHandle, action: &str) {
             }
         }
         "toggle-any-key" => {
-            let (mut stored, _) = assist::load_settings(app);
-            stored.any_key_trigger = !stored.any_key_trigger;
-            let on = stored.any_key_trigger;
-            if let Err(err) = assist::save_settings_for(app, &stored) {
-                assist::notify(app, &err, true);
-                return;
-            }
-            assist::notify(
-                app,
-                if on {
-                    "Any-key trigger ON. Arm typing, then press any key. (A keyboard hook is installed only while armed.)"
-                } else {
-                    "Any-key trigger OFF. Arm, then press the type hotkey."
-                },
-                false,
-            );
+            // Alt+K arms typing exactly like Ctrl+Shift+Y does.
+            //
+            // It used to flip a hidden `any_key_trigger` setting and print
+            // "arm typing, then press any key", so the shortcut looked broken
+            // until you knew a second hotkey was required. There is no hidden
+            // state any more: this is the same arm the type hotkey does, and
+            // the same hotkey types.
+            arm_typer(app);
         }
         "toggle-hide-window" => {
             let (mut stored, _) = assist::load_settings(app);
@@ -555,7 +548,8 @@ fn stealth_note() -> String {
 pub struct StealthStatus {
     /// True when the window is out of the taskbar and Alt-Tab.
     pub window_hidden: bool,
-    /// True when a keyboard hook is installed right now.
+    /// Always false; the global keyboard hook was removed. Kept so the panel's
+    /// existing shape does not change.
     pub any_key_armed: bool,
     /// What works, in plain language, including what does not.
     pub note: String,
@@ -566,19 +560,19 @@ fn stealth_status(app: AppHandle) -> StealthStatus {
     let (stored, _) = assist::load_settings(app);
     StealthStatus {
         window_hidden: cfg!(windows) && stored.hide_window && hide_is_hidden(),
-        any_key_armed: cfg!(windows) && stored.any_key_trigger,
+        // Always false now. The global keyboard hook is gone, so nothing is
+        // "armed to catch any key"; the field stays so the existing frontend
+        // contract does not need a coordinated release.
+        any_key_armed: false,
         note: stealth_note(),
     }
 }
 
-/// Arm the auto-typer, or type if it is already armed.
+/// Arm typing, or type if it is already armed.
 ///
-/// The same hotkey is both halves on purpose. Catching "any key" globally needs
-/// a `WH_KEYBOARD_LL` hook, which is the exact mechanism anti-cheat and
-/// keylogger detection look for — shipping one would defeat the point of the
-/// rest of this app. Pressing the hotkey twice gives the same guarantee (a
-/// deliberate second action, cancelling available in between) with only
-/// `RegisterHotKey`.
+/// The same hotkey is both halves: one press arms, the next types. That needs
+/// only `RegisterHotKey` — no global hook, so no keystroke is ever observed
+/// outside this app. `Alt+K` and `Ctrl+Shift+Y` both land here.
 fn arm_typer(app: &AppHandle) {
     let Some(typer) = app.try_state::<typer::Typer>() else {
         return;
@@ -615,104 +609,23 @@ fn arm_typer(app: &AppHandle) {
         return;
     }
 
-    let (stored, _) = assist::load_settings(app);
-    let any_key = stored.any_key_trigger;
-
+    // Arming is always manual, and the second press of the same hotkey types.
+    // The former global `WH_KEYBOARD_LL` hook fired on any keystroke, which is
+    // the pattern keylogger and anti-cheat scanners look for, and it made an
+    // ordinary "arm and type" flow behave differently from one keypress to the
+    // next.
     match typer.arm(state.get()) {
         Ok(chars) => {
-            // Both paths end with `type_pending`, so a hook-driven run and a
-            // hotkey-driven run cannot drift apart in what they actually type.
-            if any_key {
-                match arm_any_key(app) {
-                    Ok(()) => assist::notify(
-                        app,
-                        &format!(
-                            "Armed: {chars} characters. Focus the target window and press any key to type. Ctrl+Shift+X cancels."
-                        ),
-                        false,
-                    ),
-                    // Never leave the typer armed with nothing watching for the
-                    // trigger: say why and fall back to the hotkey.
-                    Err(err) => assist::notify(
-                        app,
-                        &format!("{err} Press Ctrl+Shift+Y to type instead."),
-                        true,
-                    ),
-                }
-            } else {
-                assist::notify(
-                    app,
-                    &format!(
-                        "Armed: {chars} characters. Focus the target window, then Ctrl+Shift+Y. Ctrl+Shift+X cancels."
-                    ),
-                    false,
-                );
-            }
+            assist::notify(
+                app,
+                &format!(
+                    "Armed: {chars} characters. Focus the target window, then Ctrl+Shift+Y. Ctrl+Shift+X cancels."
+                ),
+                false,
+            );
         }
         Err(err) => assist::notify(app, &err, true),
     }
-}
-
-/// Start the low-level keyboard hook that turns any key into the trigger.
-///
-/// Installed only for the length of one armed run and torn down as soon as it
-/// fires, so the hook is not sitting on the system while the app is idle.
-#[cfg(windows)]
-fn arm_any_key(app: &AppHandle) -> Result<(), String> {
-    // `Hook::install` is cheap, but a second one while the first is alive is
-    // always a bug: it would double-type. Replacing is the safe answer.
-    let handle = match hook::Hook::install() {
-        Ok(h) => h,
-        Err(e) => return Err(e),
-    };
-
-    let app_handle = app.clone();
-    std::thread::spawn(move || {
-        // Poll rather than block: the hook callback cannot call into Tauri, and
-        // a blocking wait would need a second thread to notice cancel.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while std::time::Instant::now() < deadline {
-            if handle.take_key().is_some() {
-                break;
-            }
-            let armed = app_handle
-                .try_state::<typer::Typer>()
-                .map(|t| t.is_armed())
-                .unwrap_or(false);
-            if !armed {
-                return; // cancelled or already typed by the hotkey
-            }
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-
-        // The hook is uninstalled here, by `drop`, before the keystroke is
-        // synthesised — otherwise the app's own `SendInput` would trip it.
-        drop(handle);
-
-        if let Some(typer) = app_handle.try_state::<typer::Typer>() {
-            if !typer.is_armed() {
-                return;
-            }
-            // One beat for the pressed key to land in the target window before
-            // the answer starts arriving behind it.
-            std::thread::sleep(std::time::Duration::from_millis(180));
-            match typer.trigger() {
-                Ok(Some(text)) => {
-                    let chars = text.chars().count();
-                    assist::notify(&app_handle, &format!("Typed {chars} characters."), false);
-                }
-                Ok(None) => {}
-                Err(err) => assist::notify(&app_handle, &err, true),
-            }
-        }
-    });
-
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn arm_any_key(_app: &AppHandle) -> Result<(), String> {
-    Err("Any-key typing is Windows only.")
 }
 
 /// Register every shortcut, replacing whatever was registered before.
@@ -931,6 +844,12 @@ fn api_base(app: &AppHandle) -> String {
 pub struct AccessView {
     pub signed_in: bool,
     pub allowed: bool,
+    /// Machine-readable reason, so the panel can tell a real sign-out from a
+    /// dropped connection. `NoSession` and `Revoked` are the only two where
+    /// showing the sign-in card is the honest answer; `Offline` means the
+    /// session on disk is probably still fine and the screen must not be
+    /// swapped out from under someone who is already signed in.
+    pub reason: String,
     pub message: String,
     pub code: String,
     pub display_name: String,
@@ -943,10 +862,46 @@ pub struct AccessView {
 }
 
 impl AccessView {
+    /// The word the panel matches on. Kept short and stable: it is compared
+    /// literally on the other side of the IPC boundary.
+    fn reason_of(reason: &gate::Denied) -> &'static str {
+        match reason {
+            gate::Denied::NoSession => "no-session",
+            gate::Denied::Revoked => "revoked",
+            gate::Denied::Offline(_) => "offline",
+            gate::Denied::Exhausted => "exhausted",
+        }
+    }
+
+    /// A verdict that comes from the last good answer rather than a fresh one.
+    ///
+    /// A brief network blip must not repaint the panel into the sign-in card:
+    /// the token on disk is untouched, and nine times out of ten the next
+    /// request works. The cached grant is reused and the message says the
+    /// server could not be reached, which is a one-line hint rather than a
+    /// demand to type a password again.
+    fn stale(grant: &gate::Grant, why: &gate::Denied) -> Self {
+        Self {
+            signed_in: true,
+            allowed: true,
+            reason: "offline".into(),
+            message: format!("Cannot reach the server right now ({}). Using the last known limits.", why.message()),
+            code: grant.code.clone(),
+            display_name: grant.display_name.clone(),
+            used_today: grant.used_today,
+            token_limit: grant.token_limit,
+            remaining_tokens: grant.remaining_tokens,
+            request_limit: grant.request_limit,
+            remaining_requests: grant.remaining_requests,
+            is_admin: grant.is_admin,
+        }
+    }
+
     fn denied(reason: &gate::Denied, signed_in: bool) -> Self {
         Self {
             signed_in,
             allowed: false,
+            reason: Self::reason_of(reason).into(),
             message: reason.message(),
             code: String::new(),
             display_name: String::new(),
@@ -963,6 +918,11 @@ impl AccessView {
         Self {
             signed_in: true,
             allowed: grant.can_ask(),
+            reason: if grant.can_ask() {
+                String::new()
+            } else {
+                "exhausted".into()
+            },
             message: if grant.can_ask() {
                 String::new()
             } else {
@@ -1024,10 +984,27 @@ pub(crate) fn refresh_access(app: &AppHandle) -> AccessView {
             AccessView::denied(&gate::Denied::Revoked, false)
         }
         Err(other) => {
-            if let Some(state) = app.try_state::<Access>() {
-                state.set(None);
+            // A network failure is not a sign-out. The token on disk was never
+            // touched, and the usual cause is a laptop that woke up a second
+            // ago or a flaky connection — not an administrator revoking the
+            // account. Keep the last known grant and say the server could not
+            // be reached, so the panel does not flip to the sign-in card in
+            // the middle of a session.
+            //
+            // The cached grant is *not* trusted for a revoke: `Revoked` is
+            // handled above and clears the session, so this branch only ever
+            // covers the "cannot tell" case.
+            match app.try_state::<Access>().and_then(|state| state.get()) {
+                Some(grant) => AccessView::stale(&grant, &other),
+                None => {
+                    // No previous verdict to fall back on. Someone who has never
+                    // had a successful check still learns why nothing works.
+                    if let Some(state) = app.try_state::<Access>() {
+                        state.set(None);
+                    }
+                    AccessView::denied(&other, true)
+                }
             }
-            AccessView::denied(&other, true)
         }
     }
 }
