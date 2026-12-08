@@ -411,6 +411,38 @@ What is **not** done, and why:
   where extracting the binary gains an attacker nothing, and it is why this
   section is short: the architecture already made the question mostly moot.
 
+### If you were planning to bake the key in at build time
+
+Don't — and it is worth being precise about why, because the instinct ("compile
+it in so it can't be read") produces the opposite of the intended result.
+
+| Approach | What an attacker needs | Verdict at build time |
+| --- | --- | --- |
+| `.env` beside the exe (today) | the file, which is not in the exe | **safest** — exe is harmless to share |
+| `env!` / `option_env!` / `include_str!` / `build.rs` | `strings GhostPanel.exe \| findstr gsk_` | seconds; strip does not touch it |
+| XOR / base64 / "encrypted" literal | the same, plus reading the 20-line decoder | an hour |
+| Your own proxy server | an account on your proxy | **the only real option** |
+
+The first row is the important one. `strip = "symbols"` removes *symbol names*,
+not *data* — a key compiled in with `include_str!` lands in `.rdata` as a plain
+literal and `strings` finds it in about as long as it takes to type the command.
+XOR'ing it first doesn't help: the decryptor is in the same binary, so the
+"decryption" is a step for the attacker, not a barrier. There is no version of
+this that survives contact with a debugger.
+
+Compare the two failure modes. With the key compiled in, **you cannot share the
+exe with anyone** — one friend, one download link, one USB stick, and your key is
+burnt and possibly rate-limited or billed. With `.env`, the exe is harmless and
+whoever runs it supplies their own key. Baking it in doesn't protect the key from
+the attacker; it hands the attacker a reason to go looking.
+
+The honest ranking for a real release is: BYOK (what it does now) → proxy →
+baked-in. If you later want to distribute this to people who will not go get
+their own key, build the proxy: the app then talks to your endpoint, and what is
+in the binary is an endpoint URL plus, at worst, a token you can rotate, rate
+limit and revoke per user. That is a key you can *defend*; a baked-in secret is
+one you can only *hope* nobody runs `strings` on.
+
 ## Compatibility
 
 - **Windows 10 2004 (build 19041)+** for the clean exclusion; older builds show a
