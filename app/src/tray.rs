@@ -54,8 +54,8 @@ pub fn run(core: Core) {
         builder = builder.with_icon(icon);
     }
 
-    let tray: TrayIcon = match builder.build() {
-        Ok(tray) => tray,
+    let mut tray: Option<TrayIcon> = match builder.build() {
+        Ok(tray) => Some(tray),
         Err(err) => {
             // No tray is survivable: the hotkeys still work, and the panel is
             // still reachable by Ctrl+Shift+Space.
@@ -88,8 +88,10 @@ pub fn run(core: Core) {
         while let Ok(event) = menu_events.try_recv() {
             did_something = true;
             if ids.handle(&event, &core) {
-                // Quit was chosen. Dropping the tray removes the icon.
-                drop(tray);
+                // Quit was chosen. Dropping the tray removes the icon; `take`
+                // rather than `drop` because this runs inside a loop and
+                // `drop(tray)` would move it out of scope on the first pass.
+                drop(tray.take());
                 crate::state::request_quit();
                 return;
             }
@@ -103,41 +105,23 @@ pub fn run(core: Core) {
             }
         }
 
+        // Pump every iteration, not only when the channels were empty.
+        //
+        // The tray icon is a Win32 window on this thread and its clicks arrive
+        // as window messages. Pumping is what lets `tray-icon` turn them into
+        // `TrayIconEvent`s — and the context menu is a window too, so a menu
+        // click also needs a pump before the event exists. Skipping the pump
+        // whenever something *had* arrived would make the menu deliver one item
+        // and then stop until the next idle tick, which reads as "the menu
+        // works sometimes".
+        crate::platform::pump_messages();
+
         if !did_something {
-            // The tray icon is a Win32 window on this thread, and its clicks
-            // arrive as window messages, not as channel sends. Pumping the
-            // message queue is what lets `tray-icon` translate them into
-            // `TrayIconEvent`s at all — a loop that only polled the channels
-            // would sit there forever with an icon that does not respond.
-            pump_once();
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 }
 
-/// Drain and dispatch any pending window messages for this thread.
-///
-/// On Windows this is the `PeekMessageW`/`DispatchMessageW` pair that every
-/// Win32 UI thread runs. Elsewhere there is nothing to pump, so it is a no-op.
-fn pump_once() {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, PeekMessageW, PM_REMOVE,
-        };
-
-        // SAFETY: `PeekMessageW` with a null window and a null filter inspects
-        // this thread's queue only, and `DispatchMessageW` dispatches a message
-        // this function just filled in.
-        unsafe {
-            let mut message: windows_sys::Win32::UI::WindowsAndMessaging::MSG =
-                std::mem::zeroed();
-            while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                DispatchMessageW(&message);
-            }
-        }
-    }
-}
 
 /// The menu item ids, compared by identity because `tray-icon` hands back an
 /// opaque one on every event.

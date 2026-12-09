@@ -186,6 +186,51 @@ pub fn toggle_window_hiding(core: &Core) {
     );
 }
 
+/// Drain and dispatch any window messages already queued for this thread.
+///
+/// **This is not optional on Windows, and it is the subtle part of the port.**
+/// Both `global-hotkey` and `tray-icon` work by creating a hidden Win32 window
+/// of their own and receiving input as window messages (`WM_HOTKEY`, the
+/// notification-area callbacks). A message sits in the thread's queue until
+/// something calls `PeekMessageW`/`GetMessageW` on that thread. A thread that
+/// only blocks on a channel therefore never sees a single hotkey: the channel
+/// is filled from inside the window procedure, which only runs when the queue
+/// is drained.
+///
+/// The first version of `hotkeys.rs` did exactly that — `receiver.recv()` with
+/// no pump — and it would have compiled, built, launched, and responded to
+/// nothing at all.
+///
+/// Returns true if at least one message was dispatched, so a caller can decide
+/// whether to sleep.
+pub fn pump_messages() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, PeekMessageW, PM_REMOVE, MSG,
+        };
+
+        let mut dispatched = false;
+        // SAFETY: a null window handle with a null filter means "any message
+        // for this thread". `message` is owned by this function and is only
+        // read by `DispatchMessageW` after `PeekMessageW` filled it in.
+        unsafe {
+            let mut message: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&message);
+                dispatched = true;
+            }
+        }
+        dispatched
+    }
+    #[cfg(not(windows))]
+    {
+        // X11 and the macOS run loop deliver their events on their own threads,
+        // so there is nothing to drain here.
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

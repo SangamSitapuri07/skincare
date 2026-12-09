@@ -9,11 +9,19 @@
 //! ## Why the table is data
 //!
 //! The webview version had a `hotkeys_for()` that returned `(Shortcut, action)`
-//! pairs and an `action_for()` that looked a pressed shortcut back up. That
-//! indirection existed because the UI could rebind two of the keys. Now the
-//! pairs are registered and handled in one place, and the rebind path updates
-//! the stored settings and calls [`reload`] — no string dispatch, no second
-//! lookup, and no way for the table and the handler to disagree.
+//! pairs and an `action_for()` that looked a pressed shortcut back up, with two
+//! tables that could disagree. Here the table is registered and handled in one
+//! place: `register_all` builds the id→action map from the same `table()` the
+//! loop reads, so there is no second lookup to drift.
+//!
+//! ## The message pump is not optional
+//!
+//! `global-hotkey` delivers a hotkey by creating a hidden window and letting
+//! Windows post `WM_HOTKEY` to it; the crate's window procedure is what puts the
+//! event on the channel. A thread that only blocks on that channel never drains
+//! its queue, so the procedure never runs, so the channel stays empty — a
+//! self-deadlock that compiles and launches cleanly and responds to nothing.
+//! See [`crate::platform::pump_messages`].
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -168,50 +176,45 @@ pub fn table(capture: Option<HotKey>, ask: Option<HotKey>) -> Vec<Binding> {
     out
 }
 
-/// The live registration, replaced wholesale when settings change.
-static MANAGER: OnceLock<Mutex<Option<GlobalHotKeyManager>>> = OnceLock::new();
+/// Which action each registered hotkey id maps to.
+///
+/// This lives in a `static` because the UI thread and the hotkey thread both
+/// need it (the panel's shortcut card, and the event loop). A `HashMap<u32,
+/// Action>` is `Send + Sync`, unlike the manager itself.
 static LOOKUP: OnceLock<Mutex<HashMap<u32, Action>>> = OnceLock::new();
 
 fn lookup() -> &'static Mutex<HashMap<u32, Action>> {
     LOOKUP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn manager() -> &'static Mutex<Option<GlobalHotKeyManager>> {
-    MANAGER.get_or_init(|| Mutex::new(None))
-}
-
-/// Register everything in the table, replacing whatever was registered before.
+/// Register the whole table, replacing whatever was registered before.
 ///
-/// Called once at startup and again after a settings change. Unregistering
-/// first matters: `RegisterHotKey` fails for an already-registered combination,
-/// and the first version of the webview app logged a spurious error on every
-/// launch because of it.
-pub fn reload(core: &Core) -> Result<usize, String> {
+/// **Takes the manager by reference and lives on the thread that created it.**
+/// `GlobalHotKeyManager` holds a Win32 `HWND`, so it is not `Send`: it cannot
+/// be stored in a `static` and it cannot outlive the thread whose message queue
+/// it posts to. The first draft put it in `static MANAGER: Mutex<Option<..>>`
+/// and that is a compile error — `static` requires `Sync`, which requires
+/// `Send`.
+///
+/// The manager therefore stays a local in [`run`], and this function is called
+/// only from there. Unregistering first matters: `RegisterHotKey` fails for a
+/// combination that is already registered, and the webview version logged a
+/// spurious error on every launch because of it.
+fn register_all(manager: &GlobalHotKeyManager, core: &Core) -> usize {
     let stored = core.stored();
     let capture = crate::settings::parse_hotkey(&stored.capture_hotkey);
     let ask = crate::settings::parse_hotkey(&stored.ask_hotkey);
 
-    let mut guard = manager()
-        .lock()
-        .map_err(|_| "the hotkey manager lock is poisoned".to_string())?;
-
-    if guard.is_none() {
-        let created = GlobalHotKeyManager::new()
-            .map_err(|e| format!("cannot register global hotkeys: {e}"))?;
-        *guard = Some(created);
-    }
-    let manager = guard.as_ref().expect("just created");
-
-    // Start from nothing so a rebind cannot leave the old key live.
-    let existing: Vec<u32> = lookup()
-        .lock()
-        .map(|map| map.keys().copied().collect())
-        .unwrap_or_default();
-    for id in existing {
-        let _ = manager.unregister_id(id);
+    // Start from nothing so a rebind cannot leave the old key live. The table
+    // is known, so unregister exactly what is in it rather than guessing.
+    for binding in table(capture, ask) {
+        let _ = manager.unregister(binding.hotkey);
     }
 
-    let mut map = lookup().lock().map_err(|_| "the lookup lock is poisoned".to_string())?;
+    let mut map = match lookup().lock() {
+        Ok(map) => map,
+        Err(_) => return 0,
+    };
     map.clear();
 
     let mut registered = 0;
@@ -240,41 +243,72 @@ pub fn reload(core: &Core) -> Result<usize, String> {
         }
     }
 
-    Ok(registered)
+    registered
 }
 
 /// The hotkey thread: block on the receiver and apply whatever arrived.
 pub fn run(core: Core, shared: Shared) {
-    if let Err(err) = reload(&core) {
-        eprintln!("display-helper: {err}");
-        return;
+    // Created *on this thread*, and dropped when this function returns. Both
+    // facts matter: the manager's hidden window belongs to this thread's
+    // message queue, and destroying it from another thread would leave the
+    // registration pointing at a dead window.
+    let manager = match GlobalHotKeyManager::new() {
+        Ok(manager) => manager,
+        Err(err) => {
+            // No hotkeys is survivable — the tray still reaches everything —
+            // but the user deserves to know why nothing responds.
+            eprintln!("display-helper: cannot register global hotkeys: {err}");
+            return;
+        }
+    };
+
+    let registered = register_all(&manager, &core);
+    if registered == 0 {
+        eprintln!("display-helper: no hotkeys could be registered");
     }
 
     let receiver = GlobalHotKeyEvent::receiver();
 
+    // Poll-and-pump, not `receiver.recv()`.
+    //
+    // The events in that channel are produced from inside this thread's own
+    // window procedure: `global-hotkey` creates a hidden window and
+    // `RegisterHotKey`s against it, Windows posts `WM_HOTKEY` to that window,
+    // and the crate's `wndproc` is what pushes to the channel. The window
+    // procedure only runs when this thread drains its message queue.
+    //
+    // So a loop that blocks on `recv()` deadlocks against itself: it waits for
+    // a message that can only be produced by code that will never be called.
+    // It compiles, launches, and quietly responds to nothing.
     loop {
-        let Ok(event) = receiver.recv() else {
-            // The channel closed, which means the manager was dropped. Nothing
-            // can arrive after this, so the loop is finished.
-            return;
-        };
-        if event.state != HotKeyState::Pressed {
-            continue;
+        while let Ok(event) = receiver.try_recv() {
+            if event.state != HotKeyState::Pressed {
+                continue;
+            }
+
+            let action = lookup()
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&event.id).copied());
+
+            let Some(action) = action else { continue };
+
+            if matches!(action, Action::Quit) {
+                crate::state::request_quit();
+                continue;
+            }
+
+            apply(&core, &shared, action);
         }
 
-        let action = lookup()
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&event.id).copied());
-
-        let Some(action) = action else { continue };
-
-        if matches!(action, Action::Quit) {
-            crate::state::request_quit();
-            continue;
+        // Drain the queue. This is what lets the events above ever exist.
+        if !crate::platform::pump_messages() {
+            // Nothing to dispatch, so a short sleep is not a busy wait — it
+            // keeps the thread off the CPU while the user is not pressing
+            // anything. 10 ms is well under a human's perception of "instant"
+            // and still costs effectively nothing.
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-
-        apply(&core, &shared, action);
     }
 }
 
