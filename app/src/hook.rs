@@ -132,7 +132,7 @@ mod imp {
                 // Report through the same channel every other failure uses, and
                 // forward the key rather than eating it: an injection failure
                 // must not turn into an unresponsive keyboard.
-                crate::assist::notify_global(&message, true);
+                eprintln!("display-helper: {message}");
                 CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
             }
         }
@@ -163,13 +163,10 @@ mod imp {
         let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(callback), std::ptr::null_mut(), 0) };
 
         if hook.is_null() {
-            crate::assist::notify_global(
-                &format!(
-                    "Cannot listen for keypresses (error {}). Another program may be \
-                     blocking keyboard hooks.",
-                    std::io::Error::last_os_error()
-                ),
-                true,
+            eprintln!(
+                "display-helper: cannot listen for keypresses (error {}). \
+                 Another program may be blocking keyboard hooks.",
+                std::io::Error::last_os_error()
             );
             typer.cancel();
             finish();
@@ -201,10 +198,7 @@ mod imp {
                 seen = now_typed;
                 last_progress = Instant::now();
             } else if last_progress.elapsed() >= IDLE_TIMEOUT {
-                crate::assist::notify_global(
-                    "Typing stopped after two minutes with no key pressed.",
-                    false,
-                );
+                eprintln!("display-helper: typing stopped after two minutes with no key pressed.");
                 typer.cancel();
                 break;
             }
@@ -258,10 +252,7 @@ mod imp {
     /// another window, and claiming one would be a lie the panel shows a tick
     /// for. Named honestly, at the point of use.
     pub fn run_session(_typer: Arc<Typer>) {
-        crate::assist::notify_global(
-            "Typing per keypress needs Windows. Run this on Windows to use Alt+K.",
-            true,
-        );
+        eprintln!("display-helper: typing per keypress needs Windows.");
     }
 
     pub fn stop() {}

@@ -35,9 +35,14 @@ pub const DEFAULT_API_BASE: &str = "https://auwcmcfsdacwallwmgfk.supabase.co/fun
 
 /// What the app uses when nothing overrides it.
 pub fn built_in_base() -> &'static str {
-    // The baked name keeps its `GHOST_` spelling: it is a symbol in a binary
-    // that is already built and shipped, not a string a user is meant to type.
-    option_env!("PANEL_API_BASE_BAKED").unwrap_or(DEFAULT_API_BASE)
+    // `option_env!` reads the build machine's environment at compile time, which
+    // is exactly what the old `build.rs` did by re-exporting the value under a
+    // second name. Without a `build.rs` there is no second name to use, so the
+    // variable is read directly: `PANEL_API_BASE=... cargo build --release`.
+    //
+    // A runtime `.env` (see [`crate::access::api_base`]) still wins over this,
+    // so a build is not stuck pointing at whatever was set when it was made.
+    option_env!("PANEL_API_BASE").unwrap_or(DEFAULT_API_BASE)
 }
 
 /// A hung server must not hang the app: after this the launch proceeds as a

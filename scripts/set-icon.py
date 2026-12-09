@@ -20,7 +20,7 @@ What gets written, and why each one exists:
 
 Usage:
 
-    python scripts/set-icon.py                      # looks for src-tauri/icons/logo.ico
+    python scripts/set-icon.py                      # looks for app/icons/logo.ico
     python scripts/set-icon.py path/to/your.ico     # or anywhere else
 
 Run it from the repository root.
@@ -34,7 +34,7 @@ import struct
 import sys
 import zlib
 
-ICON_DIR = os.path.join("src-tauri", "icons")
+ICON_DIR = os.path.join("app", "icons")
 
 # Sizes the PNG bundle entries need. 256 is the one Windows scales down from,
 # so every other size is derived from it rather than from a smaller original.
@@ -341,14 +341,14 @@ def build_icns(source_width, source_height, pixels):
 
 
 def main(argv):
-    if os.path.basename(os.getcwd()) == "src-tauri":
+    if os.path.basename(os.getcwd()) == "app":
         os.chdir("..")
 
     candidate = argv[1] if len(argv) > 1 else os.path.join(ICON_DIR, "logo.ico")
     if not os.path.isfile(candidate):
         raise IconError(
             f"no icon found at {candidate}\n"
-            "  Put your .ico at src-tauri/icons/logo.ico, or pass its path:\n"
+            "  Put your .ico at app/icons/logo.ico, or pass its path:\n"
             "  python scripts/set-icon.py C:\\path\\to\\your.ico"
         )
 

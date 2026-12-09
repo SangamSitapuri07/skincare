@@ -1,14 +1,11 @@
 # Rust
 /target/
-src-tauri/target/
+app/target/
 
 # Node
 node_modules/
 dist/
 .vite/
-
-# Tauri generated
-src-tauri/gen/
 
 # OS / editor
 .DS_Store

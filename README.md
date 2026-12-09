@@ -1,22 +1,24 @@
-# Ghost Panel
+# Display Helper
 
 Press a hotkey on any screen: the screen is captured **with no popup, no sound,
 no window** and sent to a vision model. The answer appears in a floating panel
 that screen recorders do not capture (on Windows).
 
-Built with [Tauri 2](https://v2.tauri.app) + TypeScript + Vite. Runs on your own
-API key; nothing is proxied through a server of ours.
+Written in Rust, end to end: the network, the capture, the typing, and the panel
+itself. The panel is drawn with [`egui`](https://github.com/emilk/egui) on a GL
+surface inside this process — there is no webview and no browser engine, so Task
+Manager shows one `display-helper.exe` and no child processes.
 
 ```
 Ctrl/Cmd+Shift+S  ─►  capture (panel hides for 120 ms)  ─►  downscale + JPEG
                   ─►  POST to your provider              ─►  answer in the panel
 
-Ctrl/Cmd+Shift+A  ─►  panel appears, question box focused, type then Enter
+Alt+K             ─►  arm typing: each key you press types one character of the answer
 ```
 
 > **Scope, stated plainly.** This is a privacy/UX tool for your own screen, not
 > DRM and not a security boundary. A phone camera pointed at the monitor, a
-> kernel-level capture driver, or reading the webview's memory still sees
+> kernel-level capture driver, or reading this process's memory still sees
 > everything. Do not use it to hide content from people you are sharing your
 > screen with — that is a consent problem, not a technical one.
 
@@ -208,28 +210,31 @@ message rather than hanging.
 
 ## Run it
 
-Prerequisites: [Node](https://nodejs.org) 20+, the
-[Rust toolchain](https://www.rust-lang.org/tools/install), and the platform deps
-Tauri lists in its [prerequisites guide](https://v2.tauri.app/start/prerequisites/).
-On Linux you also need the usual WebKitGTK/X11 development packages for `xcap`.
+Prerequisites: the [Rust toolchain](https://www.rust-lang.org/tools/install).
+That is the whole list. No Node, no npm, no Tauri CLI, no WebView2 runtime, and
+no web build step — the panel is drawn by `egui` inside this process.
 
 ```bash
-npm install
-npm run dev     # tauri dev — the real app
-npm run build   # tauri build — installer in src-tauri/target/release/bundle
+git pull origin arena/d7d7f781-skincare
+cargo build --release --manifest-path app/Cargo.toml
 ```
 
-Frontend-only checks (no Rust, no API key, no browser):
+That produces `app/target/release/display-helper.exe`. Run it directly. There is
+no installer to build unless you want one; see [Building the exe](#building-the-exe).
+
+### What Task Manager shows
+
+One process, `display-helper.exe`, and nothing under it. The Tauri build spawned
+`msedgewebview2.exe` and a handful of child processes for the single window; there
+is no browser engine in this build to spawn them. This is the reason the panel was
+ported, so it is worth checking once after your first build: Task Manager →
+Details, expand the app. No subtree.
+
+Rust unit tests cover the parts that are pure logic, plus one headless frame of
+each panel view:
 
 ```bash
-npm run check   # typecheck + build + 95 behaviour checks
-```
-
-Rust unit tests cover the parts that are pure logic — downscaling, prompt
-building, `.env` resolution and provider selection:
-
-```bash
-cd src-tauri && cargo test
+cargo test --manifest-path app/Cargo.toml
 ```
 
 ### First run
@@ -252,14 +257,15 @@ same key dismisses it.
 | `Ctrl/Cmd + Shift + D` | Send the last capture to the AI — no second screenshot |
 | `Ctrl/Cmd + Shift + E` | Debug the code on screen: bug, line, corrected snippet |
 | `Ctrl/Cmd + Shift + M` | Stage another screenshot, up to 3, without asking yet |
-| `Ctrl/Cmd + Shift + X` | Cancel an armed or in-progress typing session |
-| `Ctrl/Cmd + Shift + T` | Start / pause typing into the question box |
+| `Ctrl/Cmd + Shift + X` | Cancel an armed typing session |
+| `Alt + K` | **Arm typing.** Then each keypress types one character of the answer |
+| `Alt + C` | Pause / resume an armed typing session |
 | `Ctrl/Cmd + Shift + R` | Reset the question box and the answer |
 | `Alt + H` | The shortcut list, in the panel |
 | `Alt + Z` | Dim mode — fade the panel to read what is underneath |
 | `Ctrl/Cmd + Shift + Q` | Quit |
-| `Ctrl/Cmd + Shift + A` | Bring the panel up with the question box focused (rebindable) |
-| `Ctrl/Cmd + Shift + G` | Hide — same as `Alt+/`, kept because it is muscle memory |
+| `Ctrl/Cmd + Shift + A` | Bring the panel up with the question box focused (rebindable, off by default) |
+| `Ctrl/Cmd + Shift + G` | Hide — the same result as `Alt+/`, kept for keyboard-only use |
 | `Ctrl/Cmd + Shift + P` | Toggle recording invisibility |
 | `Ctrl/Cmd + Shift + Space` | Summon the panel |
 
@@ -390,21 +396,44 @@ you must notice is not the place to prove a point about monochrome.
 ## How it works
 
 ```
-src-tauri/src/
-  lib.rs        window setup, protection, hotkey table, tray, commands
-  assist.rs     the pipeline: hide → capture → ask → show, plus stage events
+app/src/
+  main.rs       the binary: one line that calls run()
+  lib.rs        startup, config directory, the old-directory migration
+  state.rs      the one lockable State, the per-frame Snapshot, the quit flag
+  core.rs       every behaviour: sign-in, capture, ask, stage, type. No window.
+  ui.rs         egui drawing only — reads a snapshot, returns Actions
+  shell.rs      the eframe window, the event loop, the clipboard
+  hotkeys.rs    the global hotkey table (Alt+K, Ctrl+Shift+S, …)
+  tray.rs       the notification-area icon and its menu
+  platform.rs   window find/hide/exclude — the Win32 calls, not the drawing
+  hook.rs       WH_KEYBOARD_LL, armed only between Alt+K and the next key
+  typer.rs      the character cursor Alt+K advances, one char per keypress
   capture.rs    xcap capture (WGC on Windows), downscale, JPEG encode, base64
   envfile.rs    `.env` parsing, lookup order, which key belongs to which provider
-  typer.rs      types the answer into the focused window, line by line
-  providers.rs  Groq / Gemini / OpenAI / Anthropic requests and error shaping
-  settings.rs   resolves .env into what a request uses; remembers hotkeys/question
-  panel.rs      panel protection, drag, resize, hide-for-capture, tray helpers
-src/
-  main.ts       panels, views, answer rendering (text only), no settings form
-  tauri.ts      typed command wrappers; browser mode fails honestly
-tests/
-  ui.test.cjs   95 behaviour checks against the built bundle (jsdom)
+  providers.rs  the hosted backend, plus Groq/Gemini/OpenAI/Anthropic for BYOK
+  settings.rs   resolves .env into what a request uses; remembers hotkeys
+  access.rs     access verdicts, sign-in, and the cache behind them
+  gate.rs       session token, machine binding, the server check
+  hide.rs       taskbar/Alt-Tab exclusion (WS_EX_TOOLWINDOW)
 ```
+
+The panel is drawn by `egui` in this process. It is not a web page: no HTML, no
+CSS, no JavaScript, and no `WebView2` runtime — so there is no second engine and
+no `msedgewebview2.exe` under the app in Task Manager.
+
+The shape is four layers, and the split is what makes the panel testable without
+a window:
+
+1. **`state`** — one `Mutex<State>` and a `Snapshot` copy taken per frame.
+2. **`core`** — everything that does something, taking a `Snapshot`-shaped event
+   and writing back through the same lock. It has no idea a window exists.
+3. **`ui`** — reads the snapshot, draws it, and *returns* an `Actions` value
+   instead of performing anything.
+4. **`shell`** — owns the window and translates `Actions` into `Core` calls.
+
+That replaces the 22 `#[tauri::command]` functions and the `panel://` event bus
+of the webview build. A repaint cannot be dropped, so the panel can no longer be
+stranded on "Capturing…" by a lost event — the bug the event bus made possible.
 
 Details that were deliberate, not incidental:
 
@@ -414,20 +443,24 @@ Details that were deliberate, not incidental:
 2. **Screenshots are downscaled to a 1568 px long edge and JPEG-encoded at q82.**
    A 4K PNG is ~5 MB per request; this is typically 150–350 KB with no accuracy
    loss for reading text, and the panel shows the exact size uploaded.
-3. **The API key never reaches the webview, and is never stored by the app.**
-   The UI does not ask for it and cannot display it; the key exists only in
+3. **The API key never reaches the UI, and is never stored by the app.** The
+   panel does not ask for it and cannot display it; the key exists only in
    `.env` and in memory for the duration of a request. `settings.json` no longer
-   has a field for it, so there is nothing to redact.
-4. **A successful protection call is not treated as proof.** Tauri's
-   `set_content_protected` returns `Ok` on Linux (where it is a no-op) and on
-   macOS 15+ (where ScreenCaptureKit ignores it), so the green state is gated on
-   a per-platform capability check instead. Details in
+   has a field for it, so there is nothing to redact. (In the webview build this
+   was a real boundary worth stating, because a devtools console or a captured
+   webview frame could have read it. There is no console any more — the panel is
+   drawn by this process — but the rule is unchanged.)
+4. **A successful protection call is not treated as proof.**
+   `SetWindowDisplayAffinity` returns success on Linux builds where the concept
+   does not exist, and macOS 15+ ignores the macOS equivalent, so the green state
+   is gated on a per-platform capability check instead. Details in
    [docs/screen-capture-protection.md](docs/screen-capture-protection.md).
-5. **The webview has no filesystem, shell or HTTP permission.** Capture and
-   network both live in Rust behind named commands, and model output is
-   rendered with `textContent`, never HTML.
-6. **Protection is per window, and it is re-armed on focus.** Any dialog added
-   later needs its own `set_content_protected(true)` or it will show up in
+5. **The panel's rendering surface has no filesystem, shell or network access.**
+   There is nothing to sandbox because there is no script engine: every widget is
+   Rust code in `app/src/ui.rs`, and model output goes into a text label, never
+   into anything that parses markup.
+6. **Protection is per window, and it is re-armed on focus.** Any window added
+   later needs its own `SetWindowDisplayAffinity` call or it will show up in
    recordings while the panel does not.
 7. **There is no settings screen, by design.** It edited six fields, five of
    which `.env` could silently override — a form that could disagree with the
@@ -445,17 +478,17 @@ Details that were deliberate, not incidental:
 configured, with your key, over HTTPS, together with the prompt and any standing
 instructions. Nothing is stored on disk by the app and there is no telemetry. The
 panel's meta line tells you which display was sent, its pixel size and the upload
-size before you press anything again. **Attach image** sends a file you pick
-instead of the screen.
+size before you press anything again.
 
 Because the screenshot is of your whole screen, anything visible on it — chat
 notifications, email, another person's window — goes to the provider too. That is
-inherent to "capture my screen and answer"; if it matters, use **Attach image**,
-or move the panel to the display you mean to share.
+inherent to "capture my screen and answer"; if it matters, close what you do not
+want sent, or use the sign-in code's per-device session on a machine dedicated to
+this.
 
 The key is read from `.env` and lives in process memory only for as long as a
 request is in flight. It is never written to a log, never rendered in the panel
-(the webview has no command that returns it) and never committed —
+(there is no code path that puts it in the state the UI draws) and never committed —
 `.env` is git-ignored. If your `.env` is readable by other users on the machine,
 the app says so on stderr with the exact `chmod` to run.
 
@@ -512,9 +545,13 @@ the server says 401/403.
 
 ### Where the code lives
 
-`%APPDATA%\com.ghost.panel\session.json` (Windows) holds the session token, and
-`gate.json` holds a hash of the code plus this machine's fingerprint. A copied
-config directory on a second machine is refused — see `src-tauri/src/gate.rs`.
+`%APPDATA%\app.displayhelper.desktop\session.json` (Windows) holds the session
+token, and `gate.json` holds a hash of the code plus this machine's fingerprint.
+A copied config directory on a second machine is refused — see `app/src/gate.rs`.
+`settings.json` in the same directory holds the hotkeys and the last question; it
+holds no credential. An install from before the rename keeps its sign-in: on
+first launch the three files are copied from the old `app.ghostpanel.desktop`
+directory once, so nobody has to type their code again.
 
 ## Building the exe
 
@@ -522,38 +559,57 @@ config directory on a second machine is refused — see `src-tauri/src/gate.rs`.
 
 | File | Where | What it is |
 | --- | --- | --- |
-| `Display Helper_0.5.0_x64-setup.exe` | `src-tauri/target/release/bundle/nsis/` | the one you send people |
-| `display-helper.exe` | `src-tauri/target/release/` | the same app, no installer |
+| `display-helper.exe` | `app/target/release/` | the whole app |
 
-The installer name comes from `productName` in `src-tauri/tauri.conf.json` plus
-the version in `Cargo.toml`. To ship a differently named binary, change
-`productName` — but note the name is also on the Start Menu entry and in
-Programs & Features, so it should be something you are happy to see there.
+There is no installer step any more. Tauri's bundler produced an NSIS setup
+program because Tauri applications expect to be installed; a single Rust binary
+does not need one, and shipping an `.exe` you can copy is simpler than shipping
+an installer that unpacks the same `.exe`. If you want a Start Menu entry, make a
+shortcut to `display-helper.exe` and put it there.
 
 ```bash
-PANEL_API_BASE=https://auwcmcfsdacwallwmgfk.supabase.co/functions/v1/skincare npm run build
+git pull origin arena/d7d7f781-skincare
+cargo build --release --manifest-path app/Cargo.toml
 ```
 
-`PANEL_API_BASE` bakes the endpoint in. Without it the built-in default is used,
-which is the same URL, so the app works either way — the variable matters when
-you point a build at a different deployment. The old `GHOST_API_BASE` spelling
-is still read, with a warning, so an existing build script keeps working.
+On Windows the binary lands at `app\target\release\display-helper.exe`. First
+build takes a few minutes because it compiles `eframe` and `egui` from scratch;
+later builds are incremental and fast.
+
+`PANEL_API_BASE` bakes a different endpoint in:
+
+```bash
+PANEL_API_BASE=https://auwcmcfsdacwallwmgfk.supabase.co/functions/v1/skincare \
+  cargo build --release --manifest-path app/Cargo.toml
+```
+
+Without it the built-in default is used, which is that same URL, so the app works
+either way. The old `GHOST_API_BASE` spelling is still read, with a warning, so an
+existing build script keeps working. **You do not need this variable**: an install
+with only `GROQ_API_KEY` in `.env` still talks to the hosted server, because
+`PANEL_PROVIDER` defaults to `hosted` and the session token stands in for a key.
 
 ### Changing the icon
 
-Put your `.ico` at `src-tauri/icons/logo.ico` and run:
+Put your `.ico` at `app/icons/logo.ico` and run:
 
 ```bash
 python scripts/set-icon.py
 ```
 
-That writes every icon Tauri needs — `icon.ico` for the exe, installer,
-shortcut, tray and Alt-Tab; the `png` sizes for the window and the bundle; the
-Microsoft Store tiles; and `icon.icns` for macOS. Standard-library Python only,
-no `npm install`, works offline.
+That writes every icon the app uses — `icon.ico` for the exe, the shortcut, the
+tray and Alt-Tab; the `png` sizes for the window and the tray; the Microsoft
+Store tiles; and `icon.icns` for macOS. Standard-library Python only — no
+packages to install, and it works offline.
 
-Then `npm run build`. The artwork appears in the tray, on the shortcut, on the
-installer and in Programs & Features.
+Then rebuild:
+
+```bash
+cargo build --release --manifest-path app/Cargo.toml
+```
+
+The artwork appears in the tray, on the window, on the shortcut and on the exe's
+file icon in Explorer.
 
 Two things worth knowing:
 
@@ -561,10 +617,15 @@ Two things worth knowing:
   frame in the `.ico`, so a 48x48 original stays soft even at 32x32.
 * **The frame must be PNG-compressed.** Frames stored as raw DIB bitmaps are
   rejected with a message rather than half-converted; re-export the `.ico`
-  with PNG compression (any online converter, or `npx tauri icon`).
+  with PNG compression (any online converter, or `npx tauri icon` still works as
+  a converter even though Tauri is no longer involved in the build).
 
-`npx tauri icon your-logo.png` is the other route, and it needs a square PNG
-rather than an `.ico`. Both end up writing the same files.
+### Setting the exe's icon without a rebuild
+
+The window, tray and shortcut icons come from `app/icons/`. The icon Explorer
+shows for the `.exe` file itself is compiled in, so changing that one does need a
+rebuild — but changing the shortcut's icon does not. Right-click the shortcut →
+Properties → Change Icon → point it at your `.ico`.
 
 ### On the file size
 
@@ -574,7 +635,7 @@ windows cannot be tens of kilobytes. The floor here is set by what is linked in:
 | Piece | Roughly | Why it is there |
 | --- | --- | --- |
 | TLS (`rustls` + `ring`) | 2-3 MB | HTTPS to the backend |
-| `tauri` + `wry` + `tao` | 4-6 MB | the window and the webview host |
+| `eframe` + `egui` + `glow` | 3-5 MB | the window, the GL surface, the widgets |
 | `xcap` + Win32 bindings | 1-2 MB | screen capture, incl. WGC |
 | `image` codecs | ~1 MB | JPEG/PNG |
 | `enigo` | small | typing into other apps |
@@ -592,7 +653,8 @@ What is already done to keep it small:
 - `strip = "symbols"` — no symbol table at all
 - `panic = "abort"` — no unwinding tables
 - `image` with only `jpeg` and `png`; `xcap` with only the features it needs
-- one webview, no bundled Chromium (WebView2 is a system component)
+- no webview at all: `egui` draws into a GL context on the window, so nothing
+  like Chromium or WebView2 is linked or spawned
 
 ### What would not help
 
@@ -615,7 +677,7 @@ extracting**, because the thing that used to be worth extracting is not there.
 | --- | --- | --- |
 | Provider key | server side, never sent to a client | **No** |
 | Session token | `session.json`, issued per install | No — and it is revocable |
-| Endpoint | compiled in (`build.rs`) | Yes — a URL is not a secret |
+| Endpoint | compiled in (`option_env!`) | Yes — a URL is not a secret |
 | Screenshots and answers | memory only, never written | **No** |
 
 What *is* done, because it is real:
@@ -623,12 +685,13 @@ What *is* done, because it is real:
 - **`[profile.release]`** sets `strip = "symbols"`, `lto = true`,
   `codegen-units = 1`, `panic = "abort"`. Function names, debug info and panic
   source paths are gone; typically a third of the size.
-- **The endpoint is baked in** by `build.rs` from `GHOST_API_BASE`, so a build
-  handed to somebody else already points at the right server and cannot be
-  redirected by editing a file next to it. `option_env!` means a build without
-  that variable still works.
-- **The frontend bundle holds no secret.** It never receives a token it could
-  leak; the native side owns the session.
+- **The endpoint can be baked in** with `PANEL_API_BASE` at compile time, so a
+  build handed to somebody else already points at the right server. The variable
+  is optional: without it the built-in default is used, which is the same
+  address.
+- **There is no bundle to hold a secret.** The webview build had to make sure its
+  JavaScript bundle never received a token. There is no JavaScript bundle now —
+  the panel is Rust — so the question does not arise.
 - **Revocation is server-side.** Even a fully disassembled and patched client
   gets no key, because there is no key in it to patch out. Cutting off the
   account cuts off the access.
@@ -655,8 +718,9 @@ one from ever reaching them.
   black box. Remote Desktop can disable DWM compositing, which disables exclusion.
 - **macOS 11+** builds; invisibility only genuinely holds on macOS 14 and older.
   Screen Recording permission is required for capture.
-- **Linux**: silent capture works on X11. Wayland does not allow it, and the app
-  says so and points you at **Attach image**.
+- **Linux**: silent capture works on X11. Wayland does not allow a client to read
+  the screen, and there is no fallback for that — the app reports the failure
+  instead of pretending.
 - Frameless positions are advisory on some Wayland compositors, so edge-resizing
   only moves the window where the compositor allows it.
 

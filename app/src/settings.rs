@@ -219,6 +219,135 @@ impl Resolved {
     }
 }
 
+/// Where `settings.json` lives: `<config dir>/settings.json`.
+pub fn settings_path(dir: PathBuf) -> PathBuf {
+    dir.join("settings.json")
+}
+
+/// Read `settings.json`, or the defaults.
+///
+/// Returns the settings and an optional warning. A missing file is not a
+/// warning — a fresh install has none, and that is the normal case. A file that
+/// exists but does not parse *is*, because silently falling back to defaults
+/// would look identical to the user's preferences being ignored, and the
+/// warning is what the startup log prints.
+///
+/// Unknown fields are accepted rather than rejected: every existing install has
+/// a `settings.json` written by an older version, some with fields that no
+/// longer exist (`apiKey`, `model`), and refusing to load one would reset the
+/// user's hotkeys for no reason. The stale fields are simply not read.
+pub fn load(dir: PathBuf) -> (StoredSettings, Option<String>) {
+    let path = settings_path(dir);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (StoredSettings::default(), None);
+        }
+        Err(err) => {
+            return (
+                StoredSettings::default(),
+                Some(format!("cannot read {}: {err}", path.display())),
+            );
+        }
+    };
+
+    match serde_json::from_str::<StoredSettings>(&text) {
+        Ok(stored) => (stored, None),
+        Err(err) => (
+            StoredSettings::default(),
+            Some(format!(
+                "{} is not readable settings ({err}); using the defaults",
+                path.display()
+            )),
+        ),
+    }
+}
+
+/// Write `settings.json`, creating the directory if it does not exist.
+///
+/// Returns the path written, so the caller can show it. Written through a
+/// temporary file in the same directory and then renamed: a crash mid-write
+/// would otherwise leave a truncated file that fails to parse on the next
+/// launch, which `load` would report as corrupt settings.
+pub fn save(dir: PathBuf, settings: &StoredSettings) -> Result<PathBuf, String> {
+    let path = settings_path(dir.clone());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+
+    let json = serde_json::to_string_pretty(settings)
+        .map_err(|e| format!("cannot encode the settings: {e}"))?;
+
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, json)
+        .map_err(|e| format!("cannot write {}: {e}", temporary.display()))?;
+    std::fs::rename(&temporary, &path)
+        .map_err(|e| format!("cannot replace {}: {e}", path.display()))?;
+
+    Ok(path)
+}
+
+/// Parse a stored hotkey string like `"CommandOrControl+Shift+S"`.
+///
+/// Returns `None` for anything unparsable rather than a default: a key the user
+/// typed wrong should leave the fixed binding in place, not silently replace it
+/// with a combination they did not choose.
+///
+/// `CommandOrControl` is accepted as an alias for `Control` on Windows and
+/// Linux and for `Meta` on macOS, which is how Tauri spelled it in the stored
+/// settings of every existing install.
+pub fn parse_hotkey(text: &str) -> Option<global_hotkey::hotkey::HotKey> {
+    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+
+    let mut modifiers = Modifiers::empty();
+    let mut code: Option<Code> = None;
+
+    for part in text.split('+').map(str::trim).filter(|part| !part.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "control" | "ctrl" => modifiers |= Modifiers::CONTROL,
+            "commandorcontrol" | "cmdorctrl" => {
+                #[cfg(target_os = "macos")]
+                {
+                    modifiers |= Modifiers::META;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    modifiers |= Modifiers::CONTROL;
+                }
+            }
+            "shift" => modifiers |= Modifiers::SHIFT,
+            "alt" | "option" => modifiers |= Modifiers::ALT,
+            "super" | "meta" | "command" | "cmd" => modifiers |= Modifiers::META,
+            other => {
+                code = Some(match other {
+                    "a" => Code::KeyA, "b" => Code::KeyB, "c" => Code::KeyC,
+                    "d" => Code::KeyD, "e" => Code::KeyE, "f" => Code::KeyF,
+                    "g" => Code::KeyG, "h" => Code::KeyH, "i" => Code::KeyI,
+                    "j" => Code::KeyJ, "k" => Code::KeyK, "l" => Code::KeyL,
+                    "m" => Code::KeyM, "n" => Code::KeyN, "o" => Code::KeyO,
+                    "p" => Code::KeyP, "q" => Code::KeyQ, "r" => Code::KeyR,
+                    "s" => Code::KeyS, "t" => Code::KeyT, "u" => Code::KeyU,
+                    "v" => Code::KeyV, "w" => Code::KeyW, "x" => Code::KeyX,
+                    "y" => Code::KeyY, "z" => Code::KeyZ,
+                    "0" => Code::Digit0, "1" => Code::Digit1, "2" => Code::Digit2,
+                    "3" => Code::Digit3, "4" => Code::Digit4, "5" => Code::Digit5,
+                    "6" => Code::Digit6, "7" => Code::Digit7, "8" => Code::Digit8,
+                    "9" => Code::Digit9,
+                    "space" => Code::Space,
+                    "/" => Code::Slash,
+                    "-" => Code::Minus,
+                    "=" => Code::Equal,
+                    _ => return None,
+                });
+            }
+        }
+    }
+
+    let code = code?;
+    Some(HotKey::new(Some(modifiers), code))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,6 +571,49 @@ mod tests {
         assert_eq!(stored.capture_hotkey, "CommandOrControl+Shift+S");
         assert_eq!(stored.ask_hotkey, "CommandOrControl+Shift+A");
         assert_eq!(stored.capture_target, "display");
+    }
+
+    /// The parser is what turns the stored strings into a registered hotkey, so
+    /// a silent failure here means the app launches with no shortcuts at all.
+    #[test]
+    fn the_stored_hotkeys_parse() {
+        use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+
+        assert_eq!(
+            parse_hotkey("CommandOrControl+Shift+S"),
+            Some(HotKey::new(
+                Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                Code::KeyS
+            )),
+            "the default capture key must parse, or nobody can capture"
+        );
+        assert_eq!(
+            parse_hotkey("CommandOrControl+Shift+A"),
+            Some(HotKey::new(
+                Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                Code::KeyA
+            ))
+        );
+        // Case and spacing are the user's, not a schema.
+        assert_eq!(parse_hotkey("alt+k"), Some(HotKey::new(Some(Modifiers::ALT), Code::KeyK)));
+        assert_eq!(
+            parse_hotkey("  Alt + K  "),
+            Some(HotKey::new(Some(Modifiers::ALT), Code::KeyK))
+        );
+    }
+
+    /// An unparsable key is left unbound rather than replaced with a default:
+    /// silently binding something the user did not ask for is worse than not
+    /// binding it at all, because the wrong key then fires a capture.
+    #[test]
+    fn junk_hotkeys_do_not_fall_back_to_something_else() {
+        assert_eq!(parse_hotkey(""), None);
+        assert_eq!(parse_hotkey("NotAKey"), None);
+        assert_eq!(parse_hotkey("Ctrl+Shift"), None, "modifiers alone are not a key");
+        assert_eq!(parse_hotkey("Ctrl+Shift+Y"), Some(global_hotkey::hotkey::HotKey::new(
+            Some(global_hotkey::hotkey::Modifiers::CONTROL | global_hotkey::hotkey::Modifiers::SHIFT),
+            global_hotkey::hotkey::Code::KeyY
+        )), "the parser is general; the *table* is what excludes Ctrl+Shift+Y");
     }
 
     #[test]

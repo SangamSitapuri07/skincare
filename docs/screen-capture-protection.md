@@ -50,6 +50,10 @@ Framework support:
 | Tauri 2 | `window.set_content_protected(true)` → same; config key `contentProtected` |
 | Win32 | `SetWindowDisplayAffinity(hwnd, 0x11)` |
 
+This app uses the Win32 row directly, from `app/src/platform.rs`. That is what
+naming the call buys: nothing between the preference and the API to return a
+success that means nothing.
+
 ### macOS — `NSWindow.sharingType`
 
 ```swift
@@ -86,9 +90,10 @@ in theory implement one, but no mainstream one does. The only portable answer is
 
 Verified in the framework sources, not assumed:
 
-- `tao` (the windowing layer under Tauri) implements `set_content_protection`
-  on Windows as `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` and on macOS
-  as `NSWindow.setSharingType(.none)`.
+- `tao` (the windowing layer under Tauri, which the earlier build used)
+  implements `set_content_protection` on Windows as
+  `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` and on macOS as
+  `NSWindow.setSharingType(.none)` — the same two calls this build makes itself.
 - On **Linux** the same method is compiled to a no-op — the parameter is
   `#[allow(unused)]` and no platform call is made. It still returns `Ok`.
 - On **macOS 15+** the sharing type *is* set, but ScreenCaptureKit ignores it,
