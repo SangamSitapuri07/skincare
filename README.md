@@ -574,7 +574,13 @@ cargo build --release --manifest-path app/Cargo.toml
 
 On Windows the binary lands at `app\target\release\display-helper.exe`. First
 build takes a few minutes because it compiles `eframe` and `egui` from scratch;
-later builds are incremental and fast.
+later builds are incremental and fast. A `Cargo.lock` is generated on that first
+build — commit it if you want the exact dependency versions locked for everyone
+else, which is the normal thing to do for a binary.
+
+If the build fails, it will be a real compiler error and not a missing
+dependency: there is no `build.rs`, no system library beyond what `eframe` needs
+on Windows, and no `npm install` to forget.
 
 `PANEL_API_BASE` bakes a different endpoint in:
 
